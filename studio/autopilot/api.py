@@ -16,6 +16,15 @@ def routes(production):
     async def save_config(request):
         return web.json_response(p.config.update(await request.json()), headers={'Cache-Control': 'no-store'})
 
+    @router.get('/api/autopilot/experience')
+    async def public_experience(request):
+        from . import public_corpus
+        result = public_corpus.summary()
+        result['enabled'] = p.config.value['public_experience']
+        if 'case' in request.query:
+            result['case'] = public_corpus.case(request.query['case'])
+        return web.json_response(result, headers={'Cache-Control': 'no-store'})
+
     @router.post('/api/autopilot/check')
     async def check(request):
         result = {}

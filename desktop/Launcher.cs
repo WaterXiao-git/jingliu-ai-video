@@ -16,7 +16,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("镜流 · AI 短剧启动中心")]
 [assembly: AssemblyVersion("0.2.0.0")]
-[assembly: AssemblyFileVersion("0.2.0.2")]
+[assembly: AssemblyFileVersion("0.2.0.3")]
 
 namespace Jingliu {
     internal static class Core {
@@ -453,7 +453,7 @@ namespace Jingliu {
                     if (target != null) rows["workspace_ready"] = Core.Ready(target);
                     var command = Core.PowerShell(root, "deploy/launch.ps1", Core.LaunchArgs("D:\\测试 目录\\", false, true));
                     rows["launch_arguments"] = command.Arguments;
-                    rows["required_files_present"] = File.Exists(Path.Combine(root, "studio", "studio.py")) && File.Exists(Path.Combine(root, "deploy", "vendor", "ComfyUI-783ab7282af1.zip"));
+                    rows["required_files_present"] = File.Exists(Path.Combine(root, "studio", "studio.py")) && File.Exists(Path.Combine(root, "deploy", "vendor", "ComfyUI-783ab7282af1.zip")) && File.Exists(Path.Combine(root, "studio", "autopilot", "public-experience.json")) && File.Exists(Path.Combine(root, "docs", "third-party", "FETV.md"));
                     File.WriteAllText(report, Core.Json.Serialize(rows), new UTF8Encoding(false)); return 0;
                 }
                 if (cli) {

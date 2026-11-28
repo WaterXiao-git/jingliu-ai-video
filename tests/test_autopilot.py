@@ -56,6 +56,10 @@ class Isolation(unittest.TestCase):
 
     def test_secret_is_redacted_and_unsafe_endpoints_rejected(self):
         cf = Config(self.store.root)
+        self.assertTrue(cf.public()['public_experience'])
+        cf.update({'public_experience': False})
+        self.assertFalse(Config(self.store.root).value['public_experience'])
+        with self.assertRaises(ValueError): cf.update({'public_experience': 'false'})
         cf.update({'text':{'api_key':'fixture-secret'}})
         self.assertNotIn('fixture-secret', json.dumps(cf.public()))
         self.assertEqual(cf.key('vision'), 'fixture-secret')
@@ -103,7 +107,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         from aiohttp import web
         from aiohttp.test_utils import TestClient, TestServer
         self.tmp=tempfile.TemporaryDirectory(); self.data=Path(self.tmp.name)
-        self.calls=[]; self.audience_count=0; self.reject_first=False; self.always_reject=False
+        self.calls=[]; self.contexts={}; self.audience_count=0; self.reject_first=False; self.always_reject=False
         self.backend_calls=[]; self.dialogue=False; self.heard='你好信号'; self.pause_backend=False
         self.backend_started=asyncio.Event();self.backend_release=asyncio.Event()
         self.pause_model=False;self.model_started=asyncio.Event();self.model_release=asyncio.Event();self.invalid_learning=False;self.asr_calls=0
@@ -111,7 +115,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
             body=await request.json(); system=body['messages'][0]['content']; role=system.split('\n',1)[0][5:]
             content=body['messages'][1]['content']
             if isinstance(content,list): content=content[0]['text']
-            context=json.loads(content); self.calls.append(role)
+            context=json.loads(content); self.calls.append(role); self.contexts[role]=copy.deepcopy(context)
             if role=='expander' and self.pause_model:
                 self.pause_model=False;self.model_started.set();await self.model_release.wait()
             if role=='expander': result=BRIEF
@@ -227,6 +231,12 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         for role in c.ROLES:
             self.assertIn(role,self.calls);self.assertIn(role+'-supervisor',self.calls);self.assertIn(role+'-media-supervisor',self.calls)
         for role in ('director-final','audience'):self.assertIn(role,self.calls)
+        for role in ('director-plan','director-final','audience'):
+            self.assertEqual(self.contexts[role]['public_experiences'],finished['public_experiences'])
+        self.assertEqual(len(finished['public_experiences']),3)
+        self.assertNotIn('plan',self.contexts['audience'])
+        self.assertNotIn('director',self.contexts['audience'])
+        self.assertNotIn('groups',self.contexts['audience'])
         # No API keys, no source project mutation; only reviewed candidates are delivered.
         journal=(self.data/'projects'/run['project_id']/'autopilot'/run['id']/'run.json').read_text(encoding='utf-8')
         self.assertNotIn('fixture-key',journal)
@@ -239,6 +249,30 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         r=await self.post(f'/api/projects/{pid}/autopilot/memory',dict(items=[dict(scope='project',kind='viewing',topic='科普',name='record',content={})]));self.assertEqual(r.status,400)
         r=await self.post(f'/api/projects/{pid}/autopilot/memory',dict(scope='project',kind='preference',topic='科普',name='voice',content={'voice':'young'}));self.assertEqual(r.status,200)
         r=await self.client.get('/api/autopilot/config');self.assertNotIn('fixture-key',await r.text())
+
+    async def test_public_experience_is_disclosed_frozen_and_can_be_disabled(self):
+        r=await self.client.get('/api/autopilot/experience?case=0')
+        self.assertEqual(r.status,200)
+        info=await r.json();self.assertEqual(info['video_count'],2476)
+        self.assertTrue(info['enabled']);self.assertEqual(info['case']['id'],'0')
+        bad=await self.client.get('/api/autopilot/experience?case=999');self.assertEqual(bad.status,400)
+        run=await self.wait(await self.create(),{'awaiting_confirmation'})
+        self.assertFalse(run.get('public_experiences'))
+        r=await self.post(self.route(run)+'/confirm',dict(version=run['brief_version'],brief=run['brief']))
+        selected=(await r.json())['public_experiences']
+        self.assertEqual(len(selected),3)
+        self.assertTrue(all(x['scope']=='public-reference' for x in selected))
+        await self.post(self.route(run)+'/cancel',{});await self.wait(run,{'cancelled'})
+        r=await self.client.get(f"/api/projects/{self.source['id']}/autopilot/memory")
+        self.assertEqual(await r.json(),[])
+        await self.post('/api/autopilot/config',{'public_experience':False})
+        frozen=await (await self.client.get(self.route(run))).json()
+        self.assertEqual(frozen['run']['public_experiences'],selected)
+        other=await self.wait(await self.create(),{'awaiting_confirmation'})
+        r=await self.post(self.route(other)+'/confirm',dict(version=other['brief_version'],brief=other['brief']))
+        self.assertEqual((await r.json())['public_experiences'],[])
+        await self.post(self.route(other)+'/cancel',{});await self.wait(other,{'cancelled'})
+        self.assertFalse(self.backend_calls)
 
     async def test_budget_stops_without_delivery(self):
         await self.post('/api/autopilot/config',{'limits':{'max_tokens':1000}})

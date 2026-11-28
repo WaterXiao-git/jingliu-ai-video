@@ -10,7 +10,7 @@ import sys
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = '0.2.0-preview.2'
+VERSION = '0.2.0-preview.3'
 SKILL_FILES = ('SKILL.md', 'scripts/jingliu.py', 'scripts/jingliu_autopilot.py', 'references/api.md',
                'references/clients.md', 'references/deploy.md', 'references/autopilot.md')
 ICON_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
@@ -18,6 +18,7 @@ ICON_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 INCLUDE = ('deploy', 'deploy/vendor', 'deploy/acceptance_guard', 'studio/web', 'studio/demo', 'studio/autopilot', 'workflows', 'scripts')
 EXTENSIONS = {'.py', '.ps1', '.yaml', '.txt', '.json', '.js', '.css', '.html', '.png', '.zip', '.modelfile'}
 FILES = ('studio/studio.py', 'studio/engine.py', 'studio/local_speech.ps1', 'README.md',
+         'studio/autopilot/public-experience.json', 'docs/third-party/FETV.md',
          'LICENSE', 'NOTICE.md', 'docs/assets/jingliu-logo.png', 'docs/installation.md',
          'docs/startup.md', 'docs/desktop.md', 'docs/autopilot.md', 'docs/MINIMAX-H3-LICENSE.txt', '打开镜流.cmd') + tuple('.agents/skills/jingliu-video/' + name for name in SKILL_FILES)
 

@@ -207,6 +207,9 @@ class Production:
         brief['topic'] = run['topic']
         experience_project = run['source_project_id'] if run.get('inherit_project_memory') else project
         run['experiences'] = self.store.experiences(experience_project, run['topic'], brief['genre'], brief['summary'])
+        from . import public_corpus
+        query = '\n'.join([brief['summary'], brief['style']] + [r['text'] for r in brief['requirements']])
+        run['public_experiences'] = public_corpus.retrieve(query, brief['genre']) if self.config.value['public_experience'] else []
         run.update(brief=brief, confirmed_at=time.time(), confirmed_hash=fingerprint(brief),
                    phase='plan', state='planning', message='需求已确认，总导演开始拆解')
         # A frozen copy is the final acceptance contract; every later gate uses it.
@@ -318,7 +321,8 @@ class Production:
     def context(self, run):
         memory = {item['id']: item for item in run['memory'] + run.get('experiences', [])}
         return dict(brief=run['brief'], seconds=run['options']['seconds'], shot_count=run['options']['shot_count'],
-                    options=run['options'], aspect=run['aspect'], assets=run['assets'], memory=list(memory.values()))
+                    options=run['options'], aspect=run['aspect'], assets=run['assets'], memory=list(memory.values()),
+                    public_experiences=run.get('public_experiences', []))
 
     async def specialist(self, run, agents, role, current, feedback=None):
         context = dict(self.context(run), plan=current, feedback=feedback or [])
@@ -486,6 +490,7 @@ class Production:
                                      context, lambda v: c.review(v, run), images=sheets, profile='vision')
         # Deliberately exclude director/group verdicts to avoid verdict anchoring.
         audience_context = dict(brief=run['brief'], options=run['options'], memory=self.context(run)['memory'],
+                                public_experiences=run.get('public_experiences', []),
                                 aspect=run['aspect'], metrics=metrics, genre_rubric=c.GENRES[run['brief']['genre']],
                                 shots=[{'id': s['id'], 'seconds': s['seconds']} for s in run['plan']['shots']])
         audience = await agents.call('audience', c.REVIEW_PROMPT + '\n职责：作为首次观看此片的独立观众，评价观感、画面完整度、节奏和音画。',

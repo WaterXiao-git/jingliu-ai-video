@@ -95,6 +95,7 @@ class DesktopDistribution(unittest.TestCase):
         self.assertTrue(all(p.is_file() for p in build.payload_files()))
         self.assertIn('scripts/jingliu.py', names)
         for name in ('studio/autopilot/service.py', 'studio/autopilot/models.py', 'studio/autopilot/media.py', 'studio/autopilot/learning.py',
+                     'studio/autopilot/public_corpus.py', 'studio/autopilot/public-experience.json', 'docs/third-party/FETV.md',
                      'studio/autopilot/store.py', 'studio/autopilot/config.py', 'studio/autopilot/contracts.py',
                      'studio/autopilot/api.py', 'studio/autopilot/__init__.py', 'studio/web/autopilot.js',
                      'studio/web/autopilot.css', 'scripts/jingliu_autopilot.py', 'docs/autopilot.md'):

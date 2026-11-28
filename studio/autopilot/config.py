@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 from .store import write
 
 DEFAULT = {
+    'public_experience': True,
     'text': {'base_url': 'https://api.deepseek.com', 'model': 'deepseek-flash',
              'key_env': 'DEEPSEEK_API_KEY', 'thinking': False, 'input_price': 0.30, 'output_price': 1.20},
     'vision': {'base_url': 'https://api.deepseek.com', 'model': 'deepseek-flash',
@@ -47,6 +48,10 @@ class Config:
 
     def update(self, body, persist=True):
         value = copy.deepcopy(self.value)
+        if 'public_experience' in body:
+            if type(body['public_experience']) is not bool:
+                raise ValueError('公开评价参考开关须为布尔值。')
+            value['public_experience'] = body['public_experience']
         for profile in ('text', 'vision', 'asr'):
             incoming = body.get(profile, {})
             if not isinstance(incoming, dict):
