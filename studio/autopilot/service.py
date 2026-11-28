@@ -15,7 +15,7 @@ from .models import Agents, BudgetExceeded
 from .store import Store, write, identifier
 from . import media
 
-ACTIVE = {'expanding', 'planning', 'producing', 'reviewing', 'reworking', 'cancelling'}
+ACTIVE = {'expanding', 'planning', 'producing', 'reviewing', 'reworking', 'learning', 'cancelling'}
 
 
 def fingerprint(value):
@@ -47,11 +47,49 @@ class Production:
             self.live[run['id']] = run
 
     def busy(self, project):
-        return any(r['project_id'] == project and r['state'] not in ('done', 'cancelled') for r in self.live.values())
+        return any(r['project_id'] == project and r.get('kind') != 'learning' and
+                   r['state'] not in ('done', 'cancelled') for r in self.live.values())
 
     def runs(self, project):
         self.studio.project(project)
-        return [r for r in self.store.runs() if project in (r['project_id'], r['source_project_id'])]
+        return [r for r in self.store.runs() if r.get('kind') != 'learning' and project in (r['project_id'], r['source_project_id'])]
+
+    def learning_jobs(self, project):
+        self.studio.project(project)
+        return [r for r in self.store.runs(project) if r.get('kind') == 'learning'][:100]
+
+    def learn(self, project_id, body):
+        project = self.studio.project(project_id)
+        if any(r['project_id'] == project_id and r.get('kind') == 'learning' and r['state'] in ACTIVE for r in self.live.values()):
+            raise ValueError('此项目已有正在运行的观看批次，请等待或停止后再开始。')
+        topic = c.text(body.get('topic'), '观看主题', 120)
+        scope = body.get('scope', 'project')
+        if scope not in ('project', 'global'):
+            raise ValueError('观看记录范围无效。')
+        sources = body.get('sources')
+        if not isinstance(sources, list) or not 1 <= len(sources) <= 20:
+            raise ValueError('每批可实际审阅1–20段已上传的参考视频。')
+        checked, seen = [], set()
+        for item in sources:
+            c.object_value(item)
+            relative = c.text(item.get('file'), '视频路径', 200)
+            self.studio.media_file(project, relative, {'.mp4', '.mov', '.mkv', '.webm'})
+            if relative in seen:
+                raise ValueError('同一观看批次不能重复包含同一文件。')
+            seen.add(relative)
+            checked.append(dict(file=relative, name=c.text(item.get('name'), '作品名称', 100),
+                                provenance=c.text(item.get('provenance'), '实际来源', 1000)))
+        run = dict(id=uuid.uuid4().hex, project_id=project_id, source_project_id=project_id, kind='learning',
+                   created=time.time(), state='learning', phase='learn', topic=topic, scope=scope,
+                   idea='参考视频观看学习', sources=checked, next_source=0, learned=[], assets=[], memory=[],
+                   reports=[], revision=0, event_count=0, transcribe_audio=body.get('transcribe_audio', True) is True,
+                   limits=copy.deepcopy(self.config.value['limits']),
+                   providers={k: copy.deepcopy(self.config.value[k]) for k in ('text', 'vision', 'asr')},
+                   usage=dict(calls=0, tokens=0, cost_usd=0.0, generations=0), message='准备实际审阅参考视频')
+        self.store.save(run)
+        self.store.event(run, 'user', 'audience', 'learning_requested', {'count': len(checked), 'scope': scope, 'topic': topic})
+        self.launch(run)
+        return run
 
     def get(self, project, run_id):
         run = self.live.get(run_id) or self.store.get(project, run_id)
@@ -94,7 +132,7 @@ class Production:
         if not isinstance(selected, list) or not set(selected) <= {a['id'] for a in source['assets']}:
             raise ValueError('选择的参考素材无效。')
         memory = self.store.context(source_id, topic, body.get('inherit_style', ''))
-        if not body.get('inherit_project_memory', False):
+        if body.get('inherit_project_memory') is not True:
             memory = [m for m in memory if m['scope'] == 'global' or m['kind'] == 'style']
         child = self.studio.new(source['name'][:65] + ' · AI 创作', source['aspect'])
         for original in source['assets']:
@@ -129,6 +167,7 @@ class Production:
                    created=time.time(), state='expanding', phase='expand', message='正在拓展创意',
                    idea=idea, topic=topic, options=opts, memory=memory, assets=copy.deepcopy(child['assets']),
                    aspect=child['aspect'], limits=copy.deepcopy(self.config.value['limits']),
+                   inherit_project_memory=body.get('inherit_project_memory', False) is True,
                    providers={k: copy.deepcopy(self.config.value[k]) for k in ('text', 'vision', 'asr')},
                    usage=dict(calls=0, tokens=0, cost_usd=0.0, generations=0), revision=0,
                    job_map={}, shot_map={}, asset_map={}, reports=[], event_count=0)
@@ -166,6 +205,8 @@ class Production:
             raise ValueError('需求版本已变更，请刷新后确认。')
         brief = c.brief(body.get('brief', run['brief']))
         brief['topic'] = run['topic']
+        experience_project = run['source_project_id'] if run.get('inherit_project_memory') else project
+        run['experiences'] = self.store.experiences(experience_project, run['topic'], brief['genre'], brief['summary'])
         run.update(brief=brief, confirmed_at=time.time(), confirmed_hash=fingerprint(brief),
                    phase='plan', state='planning', message='需求已确认，总导演开始拆解')
         # A frozen copy is the final acceptance contract; every later gate uses it.
@@ -203,6 +244,10 @@ class Production:
     async def drive(self, run):
         agents = Agents(self.studio.session, self.config, self.store, run)
         try:
+            if run.get('kind') == 'learning':
+                from .learning import watch
+                await watch(self, run, agents)
+                return
             if run['phase'] == 'expand':
                 result = await agents.call('expander', c.BRIEF_PROMPT, dict(idea=run['idea'], options=run['options'],
                     aspect=run['aspect'], assets=run['assets'], memory=run['memory'], genres=c.GENRES), c.brief)
@@ -271,8 +316,9 @@ class Production:
             self.store.save(run)
 
     def context(self, run):
+        memory = {item['id']: item for item in run['memory'] + run.get('experiences', [])}
         return dict(brief=run['brief'], seconds=run['options']['seconds'], shot_count=run['options']['shot_count'],
-                    options=run['options'], aspect=run['aspect'], assets=run['assets'], memory=run['memory'])
+                    options=run['options'], aspect=run['aspect'], assets=run['assets'], memory=list(memory.values()))
 
     async def specialist(self, run, agents, role, current, feedback=None):
         context = dict(self.context(run), plan=current, feedback=feedback or [])
@@ -439,7 +485,7 @@ class Production:
         director = await agents.call('director-final', c.REVIEW_PROMPT + '\n职责：逐项核对冻结需求和全片交付。',
                                      context, lambda v: c.review(v, run), images=sheets, profile='vision')
         # Deliberately exclude director/group verdicts to avoid verdict anchoring.
-        audience_context = dict(brief=run['brief'], options=run['options'], memory=run['memory'],
+        audience_context = dict(brief=run['brief'], options=run['options'], memory=self.context(run)['memory'],
                                 aspect=run['aspect'], metrics=metrics, genre_rubric=c.GENRES[run['brief']['genre']],
                                 shots=[{'id': s['id'], 'seconds': s['seconds']} for s in run['plan']['shots']])
         audience = await agents.call('audience', c.REVIEW_PROMPT + '\n职责：作为首次观看此片的独立观众，评价观感、画面完整度、节奏和音画。',

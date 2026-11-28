@@ -63,6 +63,7 @@ class Isolation(unittest.TestCase):
             with self.assertRaises(ValueError): cf.update({'text':{'base_url':address}})
 
     def test_paths_and_contracts_are_checked(self):
+        with self.assertRaises(ValueError): self.store.remember('global','','科普','viewing','invalid',{'score':float('nan')})
         with self.assertRaises(ValueError): c.brief(None)
         with self.assertRaises(ValueError): c.gate([])
         with self.assertRaises(ValueError): self.store.folder('../other', self.a)
@@ -76,6 +77,25 @@ class Isolation(unittest.TestCase):
         wrong = storyboard(); wrong['shots'][0]['dialogue']='不允许的台词'
         with self.assertRaises(ValueError): c.plan(wrong,run)
 
+    def test_large_library_keeps_private_scope_and_explicit_style(self):
+        match=self.store.remember('global','','其他主题','viewing','动画经验',dict(source='真实笔记',genre='动画',lessons='经验'*2000))
+        style=self.store.remember('global','','科普','style','蓝色',{'style_bible':'blue'})
+        for index in range(30):self.store.remember('global','','通用','preference',f'p{index}',{'preference':'young voices'})
+        with self.store.db:
+            self.store.db.executemany('INSERT INTO memory VALUES (?,?,?,?,?,?,?,?)',[
+                (f'{i+100:032x}','global','','旅行','viewing',f'无关记录{i}',
+                 json.dumps(dict(source='fixture',genre='剧情',lessons='无关经验'),ensure_ascii=False),2000000000+i)
+                for i in range(2100)])
+        result=self.store.experiences(self.b,'科普','动画')
+        self.assertEqual([r['id'] for r in result],[match['id']])
+        self.assertLessEqual(len(result[0]['content']['lessons']),1600)
+        inherited=self.store.context(self.b,'科普',style['id'])
+        self.assertIn(style['id'],[m['id'] for m in inherited])
+        first=self.store.memories(self.b,limit=200)
+        second=self.store.memories(self.b,limit=200,offset=200)
+        self.assertEqual(len(first),200);self.assertEqual(len(second),200)
+        self.assertTrue({m['id'] for m in first}.isdisjoint({m['id'] for m in second}))
+
 
 class Workflow(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -86,7 +106,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         self.calls=[]; self.audience_count=0; self.reject_first=False; self.always_reject=False
         self.backend_calls=[]; self.dialogue=False; self.heard='你好信号'; self.pause_backend=False
         self.backend_started=asyncio.Event();self.backend_release=asyncio.Event()
-        self.pause_model=False;self.model_started=asyncio.Event();self.model_release=asyncio.Event()
+        self.pause_model=False;self.model_started=asyncio.Event();self.model_release=asyncio.Event();self.invalid_learning=False;self.asr_calls=0
         async def completion(request):
             body=await request.json(); system=body['messages'][0]['content']; role=system.split('\n',1)[0][5:]
             content=body['messages'][1]['content']
@@ -95,6 +115,12 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
             if role=='expander' and self.pause_model:
                 self.pause_model=False;self.model_started.set();await self.model_release.wait()
             if role=='expander': result=BRIEF
+            elif role=='audience-learning':
+                result=dict(genre='动画',summary='机器人在蓝色月台等待信号，整体画面稳定。',
+                    scores={k:(92 if k!='audio_visual' or context.get('actual_transcript') else None) for k in c.DIMENSIONS},
+                    observations=[dict(time=context['metrics']['shots'][0]['samples'][0]['time'],finding='画面有青色机器人与蓝色背景。'),
+                                  dict(time=context['metrics']['shots'][0]['samples'][-1]['time'] if not self.invalid_learning else 999,finding='机器人轮廓保持一致。')],
+                    strengths=['色彩统一'],problems=['镜头运动较少'],lessons=['在同类动画中用固定颜色与轮廓维持角色识别。'])
             elif role in ('director-plan','director-reconcile'):
                 result=storyboard()
                 if self.dialogue:
@@ -115,7 +141,8 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
                                       'usage':{'prompt_tokens':200,'completion_tokens':200}})
         async def models(request): return web.json_response({'data':[{'id':'fixture'}]})
         async def asr(request):
-            reader=await request.multipart(); field=await reader.next(); await field.read()
+            reader=await request.multipart(); field=await reader.next(); audio=await field.read()
+            self.assertTrue(audio.startswith(b'RIFF'));self.asr_calls+=1
             return web.json_response({'text':self.heard})
         mock=web.Application();mock.router.add_post('/chat/completions',completion);mock.router.add_get('/models',models);mock.router.add_post('/asr',asr)
         self.provider=TestServer(mock);await self.provider.start_server()
@@ -357,3 +384,97 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.get('cancel_requested'))
         self.model_release.set()
         self.assertEqual((await self.wait(run,{'awaiting_confirmation'}))['id'],run['id'])
+
+    async def reference_video(self, suffix='mp4', audio=False):
+        import engine
+        from aiohttp import FormData
+        target=self.data/('reference.'+suffix)
+        sound=['-f','lavfi','-i','sine=frequency=440:duration=1'] if audio else []
+        audio_args=['-map','0:v','-map','1:a','-c:a','aac'] if audio else ['-an']
+        await engine.command('ffmpeg','-v','error','-y','-loop','1','-i',ROOT/'studio/demo/robot.png',*sound,
+            '-t','1','-vf','scale=160:160',*audio_args,'-threads','1','-c:v','libx264','-pix_fmt','yuv420p',target)
+        form=FormData();form.add_field('file',target.read_bytes(),filename=target.name,content_type='video/mp4')
+        response=await self.client.post(f"/api/projects/{self.source['id']}/upload",data=form,headers=self.headers)
+        self.assertEqual(response.status,200)
+        return (await response.json())['file']
+
+    async def learn_video(self, file, scope='project', transcribe=False):
+        response=await self.post(f"/api/projects/{self.source['id']}/autopilot/learning",dict(topic='科普',scope=scope,
+            sources=[dict(file=file,name='真实媒体测试样片',provenance='本机生成的测试样片')],transcribe_audio=transcribe))
+        self.assertEqual(response.status,200)
+        return await response.json()
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
+    async def test_reference_video_is_really_measured_learned_and_deduplicated(self):
+        file=await self.reference_video()
+        run=await self.wait(await self.learn_video(file),{'done'})
+        self.assertFalse(self.backend_calls)
+        self.assertEqual(run['usage']['generations'],0)
+        memories=await (await self.client.get(f"/api/projects/{self.source['id']}/autopilot/memory")).json()
+        self.assertEqual(len(memories),1)
+        record=memories[0]['content']
+        self.assertEqual(record['origin'],'reviewed-local-video')
+        self.assertEqual(len(record['media_sha256']),64)
+        self.assertIsNone(record['scores']['audio_visual'])
+        self.assertEqual(len(record['observations']),2)
+        self.assertTrue((self.data/'projects'/self.source['id']/'autopilot'/run['id']/'revision-0/evidence/metrics.json').is_file())
+        await self.wait(await self.learn_video(file),{'done'})
+        memories=await (await self.client.get(f"/api/projects/{self.source['id']}/autopilot/memory")).json()
+        self.assertEqual(len(memories),1)
+        production=await (await self.client.get(f"/api/projects/{self.source['id']}/autopilot/runs")).json()
+        self.assertEqual(production,[])
+        second_file=await self.reference_video()
+        before=self.calls.count('audience-learning')
+        response=await self.post(f"/api/projects/{self.source['id']}/autopilot/learning",dict(topic='科普',transcribe_audio=False,
+            sources=[dict(file=f,name='重复样片',provenance='测试原始文件') for f in (file,second_file)]))
+        self.assertEqual(response.status,200)
+        duplicate=await self.wait(await response.json(),{'done'})
+        self.assertEqual(duplicate['next_source'],2);self.assertEqual(len(duplicate['learned']),1)
+        self.assertEqual(self.calls.count('audience-learning')-before,1)
+        after=await (await self.client.get(f"/api/projects/{self.source['id']}")).json()
+        self.assertEqual(after,self.source)
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
+    async def test_invalid_observation_time_never_becomes_viewing_memory(self):
+        self.invalid_learning=True
+        run=await self.wait(await self.learn_video(await self.reference_video()),{'needs_attention'})
+        self.assertEqual(run['next_source'],0)
+        memories=await (await self.client.get(f"/api/projects/{self.source['id']}/autopilot/memory")).json()
+        self.assertEqual(memories,[])
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
+    async def test_learning_budget_resume_and_coverage_are_truthful(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        import studio
+        await self.post('/api/autopilot/config',{'limits':{'max_tokens':1000}})
+        job=await self.wait(await self.learn_video(await self.reference_video()),{'needs_attention'})
+        self.assertEqual(job['usage']['calls'],0)
+        folder=self.data/'projects'/job['project_id']/'autopilot'/job['id']
+        self.assertTrue((folder/'learning.json').is_file());self.assertFalse((folder/'run.json').exists())
+        await self.client.close()
+        self.app=studio.app_for(self.data);self.client=TestClient(TestServer(self.app));await self.client.start_server()
+        await self.post('/api/autopilot/config',{'limits':{'max_tokens':1000000}})
+        response=await self.post(self.route(job)+'/resume',{});self.assertEqual(response.status,200)
+        done=await self.wait(job,{'done'})
+        self.assertEqual(done['next_source'],1)
+        self.assertNotIn('delivery',done)
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
+    async def test_reference_audio_really_reaches_asr(self):
+        file=await self.reference_video(audio=True)
+        run=await self.wait(await self.learn_video(file,transcribe=True),{'done'})
+        self.assertEqual(self.asr_calls,1)
+        memories=await (await self.client.get(f"/api/projects/{self.source['id']}/autopilot/memory")).json()
+        self.assertTrue(memories[0]['content']['transcript_available'])
+        self.assertEqual(memories[0]['content']['scores']['audio_visual'],92)
+
+    async def test_experience_retrieval_respects_private_scope_and_uses_genre(self):
+        pid=self.source['id'];other='f'*32
+        private=dict(scope='project',kind='viewing',topic='秘密',name='private',content=dict(source='notes',genre='动画',lessons='private content'))
+        shared=dict(scope='global',kind='viewing',topic='旅行',name='public',content=dict(source='notes',genre='动画',lessons='跨主题的动画经验'))
+        await self.post(f'/api/projects/{pid}/autopilot/memory',dict(items=[private,shared]))
+        store=Store(self.data)
+        self.assertEqual([x['name'] for x in store.experiences(other,'科普','动画')],['public'])
+        self.assertEqual([x['name'] for x in store.experiences(pid,'科普','动画')],['public'])
+        self.assertIn('private',[x['name'] for x in store.experiences(pid,'秘密','动画')])
+        store.close()

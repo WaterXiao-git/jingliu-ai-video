@@ -10,7 +10,7 @@ import sys
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = '0.2.0-preview.1'
+VERSION = '0.2.0-preview.2'
 SKILL_FILES = ('SKILL.md', 'scripts/jingliu.py', 'scripts/jingliu_autopilot.py', 'references/api.md',
                'references/clients.md', 'references/deploy.md', 'references/autopilot.md')
 ICON_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)

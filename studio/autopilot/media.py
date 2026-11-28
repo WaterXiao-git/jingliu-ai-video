@@ -19,10 +19,18 @@ def normalized(value):
     return ''.join(c.lower() for c in value if c.isalnum())
 
 
+async def rms_level(path):
+    levels = (await command('ffmpeg', '-v', 'error', '-i', path, '-vn', '-af',
+        'astats=metadata=1:reset=0,ametadata=print:file=-', '-f', 'null', '-')).decode('utf-8', 'replace')
+    values = re.findall(r'lavfi\.astats\.Overall\.RMS_level=([^\s]+)', levels)
+    value = float(values[-1]) if values else float('-inf')
+    return round(value, 2) if math.isfinite(value) else None
+
+
 async def evidence(studio, store, run, agents):
     project = studio.project(run['project_id'])
     export = run['export']
-    video = studio.media_file(project, export['file'], {'.mp4'})
+    video = studio.media_file(project, export['file'], {'.mp4', '.mov', '.mkv', '.webm'} if run.get('kind') == 'learning' else {'.mp4'})
     folder = store.folder(project['id'], run['id']) / f"revision-{run['revision']}" / 'evidence'
     folder.mkdir(parents=True, exist_ok=True)
     info = await engine.probe(video)
@@ -33,7 +41,8 @@ async def evidence(studio, store, run, agents):
     errors, warnings = [], []
     if not v:
         raise ValueError('导出结果没有视频流。')
-    expected_ratio = 9 / 16 if project['aspect'] == '9:16' else 16 / 9
+    expected_ratio = (v['width'] / v['height'] if run.get('kind') == 'learning' else
+                      9 / 16 if project['aspect'] == '9:16' else 16 / 9)
     if abs(v['width'] / v['height'] - expected_ratio) > .01:
         errors.append('画幅不符合冻结需求。')
     if abs(duration - run['options']['seconds']) > .15:
@@ -55,6 +64,10 @@ async def evidence(studio, store, run, agents):
     if measured['freeze_events']:
         warnings.append('检测到停滞画面事件；请区分刻意静止与不应出现的冻结。')
     if a:
+        measured['audio_rms_db'] = await rms_level(video)
+        measured['audio_silent'] = measured['audio_rms_db'] is None
+        if measured['audio_silent']:
+            warnings.append('实际音轨完全静音或无法测量。')
         delta = abs(float(a.get('start_time', 0)) - float(v.get('start_time', 0)))
         measured['stream_start_delta'] = delta
         if delta > .15:
@@ -92,12 +105,9 @@ async def evidence(studio, store, run, agents):
                 audio = folder / f"{spec['id']}.wav"
                 await command('ffmpeg', '-v', 'error', '-y', '-ss', f'{offset:.4f}', '-t', str(length),
                               '-i', video, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', audio)
-                levels = (await command('ffmpeg', '-v', 'error', '-i', audio, '-af',
-                    'astats=metadata=1:reset=0,ametadata=print:file=-', '-f', 'null', '-')).decode('utf-8', 'replace')
-                rms = re.findall(r'lavfi\.astats\.Overall\.RMS_level=([^\s]+)', levels)
-                level = float(rms[-1]) if rms else float('-inf')
-                row['audio_rms_db'] = round(level, 2) if math.isfinite(level) else None
-                if not math.isfinite(level):
+                level = await rms_level(audio)
+                row['audio_rms_db'] = level
+                if level is None:
                     errors.append(f"{spec['id']} 台词音轨完全静音或无法测量。")
                 elif level < -60:
                     warnings.append(f"{spec['id']} 台词音量很低（{level:.1f} dB），请核对可听性。")

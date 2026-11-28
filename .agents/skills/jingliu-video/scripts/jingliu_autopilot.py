@@ -20,6 +20,10 @@ def main(argv=None):
     create.add_argument('--project',required=True);create.add_argument('--idea',required=True);create.add_argument('--topic',default='其他')
     create.add_argument('--seconds',type=float,default=30);create.add_argument('--shots',type=int,default=5)
     create.add_argument('--audio',choices=['tts','silent'],default='tts');create.add_argument('--style',default='')
+    learning=commands.add_parser('learning',help='列出参考视频实际观看批次');learning.add_argument('--project',required=True)
+    learn=commands.add_parser('learn',help='实际审阅已上传的参考视频，保存经验而不生成新视频')
+    learn.add_argument('--project',required=True);learn.add_argument('--file',type=Path,required=True,help='sources数组JSON，每项file/name/provenance')
+    learn.add_argument('--topic',required=True);learn.add_argument('--scope',choices=['project','global'],default='project');learn.add_argument('--no-audio',action='store_true')
     for name in ('get','confirm','resume','cancel','wait','style'):
         command=commands.add_parser(name)
         command.add_argument('--project',required=True);command.add_argument('--run',required=True)
@@ -38,6 +42,9 @@ def main(argv=None):
         if args.command=='config':result=request('/autopilot/config')
         elif args.command=='configure':result=request('/autopilot/config',json.loads(args.file.read_text(encoding='utf-8-sig')))
         elif args.command=='create':result=request(f'/projects/{args.project}/autopilot/runs',dict(idea=args.idea,topic=args.topic,seconds=args.seconds,shot_count=args.shots,audio=args.audio,inherit_style=args.style))
+        elif args.command=='learning':result=request(f'/projects/{args.project}/autopilot/learning')
+        elif args.command=='learn':result=request(f'/projects/{args.project}/autopilot/learning',dict(topic=args.topic,scope=args.scope,
+            transcribe_audio=not args.no_audio,sources=json.loads(args.file.read_text(encoding='utf-8-sig'))))
         else:
             path=f'/projects/{args.project}/autopilot/runs/{args.run}'
             if args.command=='get':result=request(path)

@@ -37,3 +37,19 @@ python scripts/jingliu_autopilot.py cancel --project <project_id> --run <id>
 公用记忆只是同一本机工作区内共用；项目记忆不跨主题隐式泄漏。同主题风格包必须显式选择，可用 `create --style <风格记忆ID>`；网页还可选择是否继承来源项目同主题记忆。观看历史来自实际审阅或用户导入；初始12类准则不是观看记录，不声称拥有未导入的大量真实历史。
 
 详细文档在仓库 `docs/autopilot.md`，EXE 也携带此文档。
+
+## 实际观看参考视频
+
+新版本可从真实参考短片积累观众经验，不限于手工笔记。先使用已有上传命令把用户选择的1–120秒视频导入本机项目，再准备sources数组JSON：
+
+```json
+[{"file":"assets/<上传返回的UUID>.mp4","name":"作品名称","provenance":"实际作品链接或授权样片来源"}]
+```
+
+```bash
+python scripts/jingliu_autopilot.py learn --project <项目ID> --file sources.json --topic "科普" --scope project
+python scripts/jingliu_autopilot.py learning --project <项目ID>
+python scripts/jingliu_autopilot.py wait --project <项目ID> --run <观看任务ID>
+```
+
+每批最多20段；使用同一预算、继续和停止接口，不启动H3。默认转写音频，`--no-audio`可关闭；无实际音频证据时音画分数必须为空。结果含真实媒体SHA256、对应抽帧时间戳、模型评分和经验。学习任务done仅表示经验写入完成，不存在视频delivery。范围默认项目专属，只有用户希望本机跨项目共用时才用global。提示词发送范围与视频创作相同：所选画面、可选音轨发送到用户配置的服务商。

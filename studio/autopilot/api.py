@@ -39,6 +39,14 @@ def routes(production):
     async def list_runs(request):
         return web.json_response(p.runs(request.match_info['project']))
 
+    @router.get('/api/projects/{project}/autopilot/learning')
+    async def list_learning(request):
+        return web.json_response(p.learning_jobs(request.match_info['project']))
+
+    @router.post('/api/projects/{project}/autopilot/learning')
+    async def learn(request):
+        return web.json_response(p.learn(request.match_info['project'], await request.json()))
+
     @router.post('/api/projects/{project}/autopilot/runs')
     async def create(request):
         run = p.create(request.match_info['project'], await request.json())
@@ -62,6 +70,8 @@ def routes(production):
             result = p.cancel(project, rid)
         else:
             run = p.get(project, rid)
+            if run.get('kind') == 'learning':
+                raise ValueError('观看学习任务没有成片交付，不能保存为成片风格包。')
             result = p.save_style(run, body.get('scope', 'project'), body.get('name', run['brief']['title']))
         return web.json_response(result)
 
@@ -69,10 +79,10 @@ def routes(production):
     async def evidence(request):
         import re
         project, rid = request.match_info['project'], request.match_info['run']
-        p.get(project, rid)
+        run = p.get(project, rid)
         revision = int(request.match_info['revision'])
         name = request.match_info['name']
-        if not 0 <= revision <= 5 or not re.fullmatch(r'(contact|reference)-[0-9]{2}\.jpg|metrics\.json', name):
+        if not 0 <= revision <= (19 if run.get('kind') == 'learning' else 5) or not re.fullmatch(r'(contact|reference)-[0-9]{2}\.jpg|metrics\.json', name):
             raise web.HTTPNotFound()
         path = p.store.folder(project, rid) / f'revision-{revision}' / 'evidence' / name
         return web.FileResponse(path, headers={'Cache-Control': 'no-store'})
@@ -81,7 +91,8 @@ def routes(production):
     async def memory(request):
         project = request.match_info['project']
         p.studio.project(project)
-        return web.json_response(p.store.memories(project), headers={'Cache-Control': 'no-store'})
+        return web.json_response(p.store.memories(project, limit=int(request.query.get('limit', 200)),
+            offset=int(request.query.get('offset', 0)), kind=request.query.get('kind')), headers={'Cache-Control': 'no-store'})
 
     @router.post('/api/projects/{project}/autopilot/memory')
     async def remember(request):
@@ -94,11 +105,12 @@ def routes(production):
         if not isinstance(items, list) or not 1 <= len(items) <= 2000:
             raise ValueError('每次可导入 1–2000 条记忆。')
         for row in items:
+            c.object_value(row)
             if row.get('kind') not in ('preference', 'style', 'viewing') or row.get('scope', 'project') not in ('global', 'project'):
                 raise ValueError('记忆类型或范围无效。')
             c.text(row.get('topic'), '主题', 120); c.text(row.get('name'), '名称', 120)
             content = row.get('content')
-            if not isinstance(content, dict) or len(json.dumps(content)) > 20000:
+            if not isinstance(content, dict) or len(json.dumps(content, ensure_ascii=False, allow_nan=False).encode('utf-8')) > 20000:
                 raise ValueError('记忆内容须为 JSON 对象，最多20KB。')
             if row['kind'] == 'viewing' and not all(content.get(k) for k in ('source', 'genre', 'lessons')):
                 raise ValueError('观看记录须包含 source（来源）、genre（类型）和 lessons（实际观察）。')

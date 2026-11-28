@@ -1,6 +1,6 @@
 'use strict';
 window.JingliuAuto = (() => {
-  const data={project:null,config:null,memories:[],runs:[],run:null,events:[],tab:'create',loading:false,editingBrief:false};
+  const data={project:null,config:null,memories:[],styles:[],memoryOffset:0,runs:[],run:null,events:[],learning:[],learningFiles:[],tab:'create',loading:false,editingBrief:false};
   const labels={expanding:'拓展创意',awaiting_confirmation:'等待你确认',planning:'团队策划',producing:'本地制作',reviewing:'独立审阅',reworking:'定向返工',needs_attention:'需要处理',interrupted:'已保存检查点',cancelling:'正在停止',cancelled:'已停止',done:'合格交付'};
   const names={expander:'创意顾问',director:'总导演',writer:'编剧',camera:'摄影',scene:'美术',continuity:'衔接',sound:'声音',audience:'观众',jingliu:'镜流引擎',system:'系统',user:'你',team:'创作团队'};
   const dims={completeness:'画面与内容完整度',aesthetics:'观感与美术',continuity:'跨镜连续性',pacing:'节奏',audio_visual:'音画与字幕'};
@@ -26,7 +26,7 @@ window.JingliuAuto = (() => {
       ${field('你的想法',textarea('idea','',4,'比如：用两个可爱角色，讲清楚刷短视频时为什么越刷越焦虑。')+'','')}
       <div class="field-row">${field('主题标签',input('topic','科普','required maxlength="120"'),'同主题才能继承所选风格包。')}${field('总时长 / 秒',input('seconds',30,'type="number" min="2" max="120" step="0.5" required'))}${field('镜头数',input('shot_count',5,'type="number" min="1" max="12" required'))}</div>
       <div class="field-row">${field('声音',`<select name="audio"><option value="tts">本地配音与字幕</option><option value="silent">无声视频</option></select>`)}${field('默认声线',`<select name="voice">${options(Object.entries(state.status.voices||{'local-zh-female':'本地中文女声'}),'local-zh-female')}</select>`)}${field('画面规格',`<select name="quality"><option value="normal">标准</option><option value="quick">快速试拍</option><option value="detail">精细</option></select>`)}</div>
-      ${field('继承的风格',`<select name="inherit_style"><option value="">新风格，不继承</option>${data.memories.filter(m=>m.kind==='style').map(m=>`<option value="${m.id}">${esc(m.topic+' · '+m.name)}</option>`).join('')}</select>`)}
+      ${field('继承的风格',`<select name="inherit_style"><option value="">新风格，不继承</option>${data.styles.map(m=>`<option value="${m.id}">${esc(m.topic+' · '+m.name)}</option>`).join('')}</select>`)}
       <label class="auto-check"><input type="checkbox" name="inherit_project_memory">继承本项目同主题的偏好与观看记录</label>
       <p class="subtle">将创建独立项目，并复制下方选中的参考图。原项目保留。未选风格时，不读取其他项目的内容。</p>
       <div class="auto-refs">${state.project.assets.map(a=>`<label class="auto-ref"><input type="checkbox" name="asset_ids" value="${a.id}" checked>${thumbnail(a.image)}<span>${esc(a.name)}</span></label>`).join('')||'<p class="subtle">暂无参考素材，团队会自行设计并生成统一参考图。</p>'}</div>
@@ -69,8 +69,10 @@ window.JingliuAuto = (() => {
       panel('团队通信与交付日志',`<ol class="auto-events">${data.events.slice(-60).reverse().map(e=>`<li><span class="mono">#${e.sequence} ${date(e.time)}</span><strong>${esc(names[e.sender]||e.sender)} → ${esc(names[e.recipient]||e.recipient)}</strong><small>${esc(e.kind)}</small><pre>${esc(typeof e.content==='string'?e.content:pretty(e.content))}</pre></li>`).join('')||'<li>等待第一项交付…</li>'}</ol>`);
   }
   function memoryView(){return `<div class="notice">共用记忆属于这台电脑的工作区，所有本机项目可用；项目记忆仅对当前项目和所选同主题继承生效。观看标准是公开的分类准则，不伪装成真实观看历史。通过审阅的作品会积累项目经验。</div>`+
+    panel('让观众实际学习参考视频',`<p>选择自己有权使用的参考短片。系统读取实际画面和音轨，保存有来源、文件校验值与时间戳观察的记录，不会生成新视频或启动 H3。</p><label class="button quiet upload">选择参考视频（每段1–120秒）<input id="auto-watch-files" type="file" accept="video/mp4,video/webm,video/quicktime,video/x-matroska" multiple></label><p class="subtle">每批最多20段，总计最多500MB；文件先上传到当前本机项目。抽帧和勾选的音轨将发送到已配置的模型服务。</p><form id="auto-learn" data-auto-form><div class="field-row">${field('主题',input('topic','科普','required'))}${field('记录范围','<select name="scope"><option value="project">仅此项目</option><option value="global">本机共用经验</option></select>')}</div>${field('来源说明',input('provenance','','required placeholder="作品链接、自己的作品或授权样片来源" maxlength="900"'))}<label class="auto-check"><input type="checkbox" name="transcribe_audio" checked>转写实际音轨，帮助理解声音与画面</label><ul>${data.learningFiles.map(s=>`<li>${esc(s.name)}</li>`).join('')||'<li>尚未选择视频</li>'}</ul><button class="button primary" type="submit" ${!data.learningFiles.length?'disabled':''}>开始实际观看学习</button></form><div id="auto-learning-jobs">${learningJobs()}</div>`)+
     panel('记录偏好或导入经验',`<form id="auto-memory" data-auto-form><div class="field-row">${field('范围','<select name="scope"><option value="project">仅此项目</option><option value="global">本机共用</option></select>')}${field('类型','<select name="kind"><option value="preference">用户偏好</option><option value="viewing">观看记录</option><option value="style">风格描述</option></select>')}</div><div class="field-row">${field('主题',input('topic','科普','required'))}${field('名称',input('name','','required'))}</div>${field('偏好、观察或风格描述',textarea('content','喜欢年轻、活泼的声线。',4))}<div class="field-row">${field('观看来源（仅观看记录需填写）',input('source','','placeholder="作品链接或自己的观看笔记来源"'))}${field('视频类型（观看记录）',input('genre','科普'))}</div><button class="button primary" type="submit">保存记忆</button></form><hr><label class="button quiet upload">批量导入观看记录 JSON<input id="auto-import" type="file" accept="application/json,.json"></label><p class="subtle">每次最多2000条，支持导入自己的真实观看笔记。格式见使用文档。</p>`)+
-    panel(`可见记忆 · ${data.memories.length} 条`,data.memories.map(m=>`<article class="auto-memory"><div><strong>${esc(m.name)}</strong> ${badge(m.scope==='global'?'本机共用':'项目专属')}${badge(m.topic)} ${badge(m.kind)}</div><pre>${esc(pretty(m.content))}</pre>${autoButton('删除这条记忆','forget',`data-id="${m.id}"`)}</article>`).join('')||'<p>还没有记忆；新主题会从干净上下文开始。</p>');}
+    panel(`可见记忆 · 第 ${Math.floor(data.memoryOffset/200)+1} 页`,(data.memories.map(m=>`<article class="auto-memory"><div><strong>${esc(m.name)}</strong> ${badge(m.scope==='global'?'本机共用':'项目专属')}${badge(m.topic)} ${badge(m.kind)}</div><pre>${esc(pretty(m.content))}</pre>${autoButton('删除这条记忆','forget',`data-id="${m.id}"`)}</article>`).join('')||'<p>本页没有记忆。新主题会从干净上下文开始。</p>')+`<div class="actions">${autoButton('上一页','memory-page',`data-dir="-1" ${data.memoryOffset===0?'disabled':''}`)}${autoButton('下一页','memory-page',`data-dir="1" ${data.memories.length<200?'disabled':''}`)}</div>`);}
+  function learningJobs(){return data.learning.map(job=>`<article class="auto-memory"><strong>${job.state==='done'?'学习完成':job.state==='learning'?'正在观看':esc(labels[job.state]||job.state)}</strong><p>${esc(job.message)}</p><small>已记录 ${job.next_source}/${job.sources.length} · ${job.usage.calls}次API · 估算 $${job.usage.cost_usd.toFixed(4)}</small><div class="actions">${['needs_attention','interrupted'].includes(job.state)?autoButton('继续学习','learning-resume',`data-id="${job.id}"`):''}${!['done','cancelled'].includes(job.state)?autoButton('停止学习','learning-cancel',`data-id="${job.id}"`):''}</div></article>`).join('');}
   function settingsView(){const cf=data.config;return panel('API 连接',`<p>默认使用 DeepSeek Flash 进行文本策划与看图审阅。模型 ID、兼容地址均可替换。填写后仅保存在本机，页面不会回显 Key。</p><form id="auto-config" data-auto-form>
     ${['text','vision'].map(profile=>`<h3>${profile==='text'?'策划与协作模型':'独立视觉审阅模型'}</h3><div class="field-row">${field('API 地址',input(profile+'_base',cf[profile].base_url,'required'))}${field('模型 ID',input(profile+'_model',cf[profile].model,'required'))}</div>${field('API Key',`<input name="${profile}_key" type="password" autocomplete="new-password" placeholder="${cf[profile].has_key?'已配置；留空保留':'填写 Key；视觉留空可复用相同环境变量对应的文本 Key'}">`)}`).join('')}
     <h3>实际语音审阅 ASR</h3>${field('语音识别完整地址',input('asr_url',cf.asr.url,'required'))}<div class="field-row">${field('请求格式',`<select name="asr_format">${options([['deepseek','DeepSeek tools/asr'],['openai','OpenAI 兼容 audio/transcriptions']],cf.asr.format)}</select>`)}${field('ASR 模型（兼容格式填写）',input('asr_model',cf.asr.model))}</div>${field('ASR Key',`<input name="asr_key" type="password" autocomplete="new-password" placeholder="留空可复用同环境变量对应的文本 Key">`)}
@@ -81,9 +83,10 @@ window.JingliuAuto = (() => {
     if(!state.project||data.loading)return;
     data.loading=true;const pid=state.project.id;
     try{
-      const [config,memories,runs]=await Promise.all([api('/autopilot/config'),api(`/projects/${pid}/autopilot/memory`),api(`/projects/${pid}/autopilot/runs`)]);
+      if(data.project!==pid)data.memoryOffset=0;
+      const [config,memories,runs,learning,styles]=await Promise.all([api('/autopilot/config'),api(`/projects/${pid}/autopilot/memory?offset=${data.memoryOffset}`),api(`/projects/${pid}/autopilot/runs`),api(`/projects/${pid}/autopilot/learning`),api(`/projects/${pid}/autopilot/memory?kind=style`)]);
       if(state.project?.id!==pid)return;
-      const old=data.run?.id;Object.assign(data,{project:pid,config,memories,runs,run:runs.find(r=>r.id===old)||runs[0]||null});
+      const old=data.run?.id;if(data.project!==pid)data.learningFiles=[];Object.assign(data,{project:pid,config,memories,styles,runs,learning,run:runs.find(r=>r.id===old)||runs[0]||null});
       if(data.run){const detail=await api(route(data.run));data.run=detail.run;data.events=detail.events;}else data.events=[];
       paint();
     }finally{data.loading=false;if(state.project?.id!==pid&&state.page==='autopilot')queueMicrotask(()=>load().catch(e=>notify(e.message,true)));}
@@ -109,6 +112,10 @@ window.JingliuAuto = (() => {
     }else if(form.id==='auto-memory'){
       const content=f.kind==='viewing'?{source:f.source,genre:f.genre,lessons:f.content}:f.kind==='style'?{style_bible:f.content}:{preference:f.content};
       await api(`/projects/${state.project.id}/autopilot/memory`,'POST',{...f,content});await load();notify('记忆已保存');
+    }else if(form.id==='auto-learn'){
+      await api(`/projects/${state.project.id}/autopilot/learning`,'POST',{topic:f.topic,scope:f.scope,
+        transcribe_audio:form.elements.transcribe_audio.checked,sources:data.learningFiles.map(s=>({...s,provenance:f.provenance+' · '+s.name}))});
+      data.learningFiles=[];await load();notify('已开始实际审阅参考视频');
     }
   }
   async function action(el){const act=el.dataset.auto;
@@ -116,6 +123,8 @@ window.JingliuAuto = (() => {
     if(act==='check'){const r=await api('/autopilot/check','POST',{});notify(Object.entries(r.results).map(([k,v])=>k+'：'+v).join('；'));return;}
     if(act==='clear-keys'){if(confirm('清除本机保存的三个 Key？环境变量中的 Key 需自行移除。')){data.config=await api('/autopilot/config','POST',{text:{api_key:''},vision:{api_key:''},asr:{api_key:''}});paint();}return;}
     if(act==='forget'){await api(`/projects/${state.project.id}/autopilot/memory/${el.dataset.id}`,'DELETE');await load();return;}
+    if(act==='memory-page'){data.memoryOffset=Math.max(0,data.memoryOffset+Number(el.dataset.dir)*200);await load();return;}
+    if(act==='learning-resume'||act==='learning-cancel'){await api(`/projects/${state.project.id}/autopilot/runs/${el.dataset.id}/${act==='learning-resume'?'resume':'cancel'}`,'POST',{});await load();return;}
     if(act==='report'){const blob=new Blob([pretty(data.run.reports)],{type:'application/json'});const u=URL.createObjectURL(blob);const a=document.createElement('a');a.href=u;a.download='jingliu-review.json';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);return;}
     if(['style','global-style'].includes(act)){await api(route(data.run)+'/style','POST',{scope:act==='global-style'?'global':'project'});await load();notify('风格包已保存，可在同主题新创作中显式选择');return;}
     if(['resume','cancel'].includes(act)){await api(route(data.run)+'/'+act,'POST',{});await load();}
@@ -123,6 +132,12 @@ window.JingliuAuto = (() => {
   document.addEventListener('click',e=>{const el=e.target.closest('button[data-auto]');if(el&&!el.disabled)runAction(el,()=>action(el));});
   document.addEventListener('input',e=>{if(e.target.closest('#auto-confirm'))data.editingBrief=true;});
   document.addEventListener('change',e=>{
+    if(e.target.id==='auto-watch-files'&&e.target.files.length)runAction(e.target,async()=>{
+      const files=[...e.target.files];if(files.length>20||files.reduce((n,f)=>n+f.size,0)>500*1024*1024)throw Error('每批最多20段，合计最多500MB');
+      const pid=state.project.id;data.learningFiles=[];
+      try{for(const file of files){const form=new FormData();form.set('file',file);notify('正在导入 '+file.name);const result=await api(`/projects/${pid}/upload`,'POST',form);data.learningFiles.push({file:result.file,name:file.name.slice(0,100)});}}
+      finally{paint();}notify('视频已导入本机，填写来源后开始观看学习');
+    });
     if(e.target.id==='auto-run'){runAction(e.target,async()=>{data.run=data.runs.find(r=>r.id===e.target.value);const d=await api(route(data.run));data.run=d.run;data.events=d.events;paint();});}
     if(e.target.id==='auto-import'&&e.target.files[0])runAction(e.target,async()=>{if(e.target.files[0].size>20*1024*1024)throw Error('导入文件最多20MB');const items=JSON.parse(await e.target.files[0].text());await api(`/projects/${state.project.id}/autopilot/memory`,'POST',{items});await load();notify('记录已导入');});
   });
@@ -132,6 +147,12 @@ window.JingliuAuto = (() => {
     try{const d=await api(route(data.run));data.run=d.run;data.events=d.events;const idx=data.runs.findIndex(r=>r.id===d.run.id);if(idx>=0)data.runs[idx]=d.run;
       if(data.tab==='monitor'){const el=$('#auto-monitor');if(el)el.innerHTML=monitorBody(d.run,['expanding','awaiting_confirmation','planning','producing','reviewing','done'],d.run.reports?.at(-1));}
       else if(data.tab==='create'&&d.run.state==='awaiting_confirmation'&&!data.editingBrief)paint();
+    }catch(e){notify(e.message,true);}
+  },2500);
+  setInterval(async()=>{
+    if(state.page!=='autopilot'||data.tab!=='memory'||!data.project||state.busy||data.loading||document.hidden||!data.learning.some(j=>['learning','planning','cancelling'].includes(j.state)))return;
+    try{const before=data.learning.filter(j=>j.state==='done').length;data.learning=await api(`/projects/${data.project}/autopilot/learning`);const el=$('#auto-learning-jobs');if(el)el.innerHTML=learningJobs();
+      if(data.learning.filter(j=>j.state==='done').length>before){data.memories=await api(`/projects/${data.project}/autopilot/memory`);notify('新的真实观看记录已写入经验库，重新打开本页可查看。');}
     }catch(e){notify(e.message,true);}
   },2500);
   return {page,activate,submit};
