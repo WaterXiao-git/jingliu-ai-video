@@ -61,6 +61,8 @@ class DesktopDistribution(unittest.TestCase):
             secrets = ('.runtime/runtime.json', 'studio/data/project.json', 'deploy/.env',
                        'deploy/.runtime/runtime.json', 'deploy/downloads/private.json',
                        'deploy/models/weights.safetensors', 'studio/web/.hidden/token.json',
+                       'studio/autopilot/secrets.json', 'studio/autopilot/config.json',
+                       'studio/autopilot/styles/private.png',
                        'deploy/vendor/models/model.gguf')
             for name in secrets:
                 file = root / name; file.parent.mkdir(parents=True, exist_ok=True); file.write_bytes(b'private')
@@ -92,6 +94,11 @@ class DesktopDistribution(unittest.TestCase):
                          'deploy/vendor/ComfyUI-783ab7282af1.zip'} <= names)
         self.assertTrue(all(p.is_file() for p in build.payload_files()))
         self.assertIn('scripts/jingliu.py', names)
+        for name in ('studio/autopilot/service.py', 'studio/autopilot/models.py', 'studio/autopilot/media.py',
+                     'studio/autopilot/store.py', 'studio/autopilot/config.py', 'studio/autopilot/contracts.py',
+                     'studio/autopilot/api.py', 'studio/autopilot/__init__.py', 'studio/web/autopilot.js',
+                     'studio/web/autopilot.css', 'scripts/jingliu_autopilot.py', 'docs/autopilot.md'):
+            self.assertIn(name, names)
         for relative in build.SKILL_FILES:
             self.assertIn('.agents/skills/jingliu-video/' + relative, names)
 

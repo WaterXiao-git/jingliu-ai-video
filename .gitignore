@@ -21,6 +21,8 @@ __pycache__/
 *.mp3
 .env
 .env.*
+secrets.json
+memory.sqlite3*
 *.pem
 *.key
 *.pfx

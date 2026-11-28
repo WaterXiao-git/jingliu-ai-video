@@ -1,6 +1,6 @@
 ---
 name: jingliu-video
-description: 操作镜流（Jingliu）本地 AI 短剧工作台：硬件检查与部署、创建项目、上传角色参考图、编写分镜、生成镜头视频、配音字幕、导出 MP4。Use when the user wants to deploy, run, or create AI short-drama videos with the local Jingliu workbench (镜流), generate shots with MiniMax H3 via ComfyUI, dub with TTS voices, or export MP4/SRT.
+description: 操作镜流（Jingliu）本地 AI 视频工作台，部署模型、逐镜制作，或通过多 Agent 创作室完成需求确认、自动制作、独立审阅和返工。Use for deploying Jingliu, creating videos with its local H3 workflow, or orchestrating its multi-agent video production API.
 ---
 
 # 镜流（Jingliu）AI 短剧操作
@@ -20,7 +20,18 @@ description: 操作镜流（Jingliu）本地 AI 短剧工作台：硬件检查�
 - 工作台不在默认地址时，用 `--base http://127.0.0.1:<端口>` 或环境变量 `JINGLIU_BASE`。
 - 媒体路径均为项目内相对路径（如 `assets/xxx.png`、`renders/xxx.mp4`、`renders/xxx.srt`）。
 - 长任务用 `wait --job-id` 轮询，进度打印到 stderr。只有 `done` 且退出码 0 才能进入下一阶段；失败为 3、取消为 4、超时为 124（不会取消后台任务）。连接或请求错误为 1，参数解析错误为 2。保留并读取 stdout 的任务 JSON；不要重复排队。
-- 硬件与隐私：一切数据留在本机；不要把用户的素材、提示词、日志外传。
+- 传统生成流程在本机运行。多 Agent 模式会将本次需求、所选记忆、参考图、成片抽帧和逐镜ASR音频发送到用户配置的API；不额外上传日志或作品，不把项目记忆自动提升到共用范围。
+
+## 多 Agent 自动创作
+
+用户希望从模糊想法自动制作、团队协作、独立审阅和定向返工时，使用
+`scripts/jingliu_autopilot.py`，先读 [references/autopilot.md](references/autopilot.md)。
+它与逐镜 CLI 同样可在仓库根目录、技能目录或按脚本绝对路径调用。
+
+创意拓展后停在 `awaiting_confirmation`。将完整想法和验收要求交给用户修改确认，
+再调用 `confirm`；外层 Agent 不能代替用户自动确认。后续工作由镜流内置团队执行。
+只把 `done` 状态的 `delivery` 当作合格作品，不把候选 `export` 或测试替身冒充真实通过。
+自动模式锁定独立子项目，需先停止再手动修改；原项目保留。
 
 ## 第 0 步：确认工作台可用
 

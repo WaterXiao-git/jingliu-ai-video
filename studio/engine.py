@@ -300,6 +300,7 @@ async def encode(project_dir, project, job, update):
     scratch.mkdir(exist_ok=True)
     voices = {asset['name']: asset.get('voice') or options['voice'] for asset in project['assets'] if asset['kind'] == 'character'}
     clips, captions, audio = [], [], []
+    timing_manifest = {'captions': [], 'speech': [], 'shots': []}
     offset = 0.0
     mode = options['audio']
     for index, shot in enumerate(project['shots']):
@@ -307,6 +308,7 @@ async def encode(project_dir, project, job, update):
         source = project_dir / (clip or shot['first'])
         frames = round(shot['seconds'] * FPS)
         seconds = frames / FPS
+        timing_manifest['shots'].append({'id': shot['id'], 'start': offset, 'end': offset + seconds})
         part = scratch / f'part{index:03d}.mp4'
         update(5 + 70 * index / len(project['shots']), f"正在装配镜头 {index + 1}/{len(project['shots'])} · {shot['title']}")
         input_args = [] if clip else ['-loop', '1', '-framerate', str(FPS)]
@@ -336,6 +338,8 @@ async def encode(project_dir, project, job, update):
             for path, length in speech:
                 stop = cursor + length / speed
                 audio.append((path, offset + cursor, length, speed))
+                timing_manifest['speech'].append({'shot_id': shot['id'], 'start': offset + cursor,
+                                                   'end': offset + stop, 'speed': speed})
                 timings.append((cursor, stop))
                 cursor = stop + gap
         elif mode == 'source' and clip:
@@ -351,6 +355,8 @@ async def encode(project_dir, project, job, update):
                     timings.append((cursor, stop))
                     cursor = stop
             for (_, words), (begin, end) in zip(lines, timings):
+                timing_manifest['captions'].append({'shot_id': shot['id'], 'start': offset + begin,
+                                                     'end': offset + end, 'text': words})
                 captions.append(f'{len(captions) + 1}\n{stamp(offset + begin)} --> {stamp(offset + end)}\n{words}\n')
         offset += seconds
     (scratch / 'timeline.txt').write_text('\n'.join(f"file '{part.name}'" for part in clips), encoding='ascii')
@@ -384,6 +390,8 @@ async def encode(project_dir, project, job, update):
         raise RuntimeError(f'导出时长异常，期望 {offset:.2f} 秒，实际 {duration:.2f} 秒。')
     relative = f"renders/{job['id']}.mp4"
     temporary.replace(project_dir / relative)
+    (project_dir / relative).with_suffix('.timeline.json').write_text(
+        json.dumps(timing_manifest, ensure_ascii=False, indent=2), encoding='utf-8')
     if captions:
         shutil.copyfile(scratch / 'captions.srt', project_dir / f"renders/{job['id']}.srt")
     for part in clips:

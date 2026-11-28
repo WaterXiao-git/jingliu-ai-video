@@ -7,6 +7,7 @@ const pages = [
   ['shots', '分镜制作', 'M4 8h16v12H4z M4 8l-1-4 16-3 1 4-16 3z M10 12l5 2.5-5 2.5z'],
   ['jobs', '生成队列', 'M9 5h12 M9 12h12 M9 19h12 M3 5h2 M3 12h2 M3 19h2'],
   ['exports', '成片与导出', 'M12 3v12 M7 10l5 5 5-5 M4 16v5h16v-5'],
+  ['autopilot', '多 Agent 创作', 'M12 3v5 M5 12h14 M5 12v6 M19 12v6 M8 8h8v8H8z M2 18h6v4H2z M16 18h6v4h-6z'],
 ];
 const icons = {plus:'M12 5v14 M5 12h14', play:'M8 5l12 7-12 7z', arrow:'M4 12h15 M14 7l5 5-5 5', image:pages[2][2], download:pages[5][2]};
 const kinds = {character:'角色', scene:'场景', prop:'道具'};
@@ -184,10 +185,11 @@ function exportsPage() {
 
 function render() {
   chrome();
-  const renderers={projects:projectList,overview,script:scriptPage,assets:assetsPage,shots:shotsPage,jobs:jobsPage,exports:exportsPage};
+  const renderers={projects:projectList,overview,script:scriptPage,assets:assetsPage,shots:shotsPage,jobs:jobsPage,exports:exportsPage,autopilot:()=>window.JingliuAuto?.page()||'<p>正在打开创作室…</p>'};
   content.innerHTML=(renderers[state.page]||projectList)();
   state.changed=false;
   window.JingliuGuide?.render();
+  if(state.page==='autopilot') window.JingliuAuto?.activate();
 }
 function leaveEdits() { return !state.changed || window.confirm('当前修改尚未保存，继续切换页面？'); }
 function go(page) {
@@ -315,6 +317,7 @@ document.addEventListener('click',event=>{
 document.addEventListener('submit',event=>{
   event.preventDefault();const form=event.target;
   runAction(event.submitter,async()=>{
+    if(form.hasAttribute('data-auto-form')) {await window.JingliuAuto.submit(form);return;}
     if(form.id==='new-form') {
       const p=await api('/projects','POST',formValues(form));dialog.close();await loadProjects();await openProject(p.id,'script');
     } else if(form.id==='asset-form') {
@@ -363,7 +366,7 @@ async function poll() {
     const active=activeJobs().length>0;
     if(wasActive&&!active&&state.project) {
       state.project=await api(projectPath());await loadProjects();await refreshStatus();
-      if(!state.changed&&!dialog.open) render();
+      if(!state.changed&&!dialog.open&&state.page!=='autopilot') render();
     } else if(state.page==='jobs'&&!dialog.open) render();
     else chrome();
   } catch(error) {

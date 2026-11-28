@@ -102,6 +102,8 @@ class Studio:
 
     def editable(self, project_id):
         require(not self.busy(project_id), '本项目有排队或运行中的任务。完成后即可继续编辑。', 409)
+        require(not (getattr(self, 'autopilot', None) and self.autopilot.busy(project_id)),
+                '多 Agent 正在制作此项目，请先停止自动创作再手动编辑。', 409)
 
     def new(self, name, aspect):
         require(name, '请输入项目名称。')
@@ -196,6 +198,9 @@ class Studio:
                         require(not target[field], '已有参考图，生成草图前请先清除该参考图。', 409)
                         sketch = blank_shot(target.get('title') or target.get('name'))
                         sketch.update(seconds=0.75, quality='quick', prompt=f'Static locked shot. {framing} {description}')
+                        if job.get('reference'):
+                            self.media_file(project, job['reference'], IMAGE_EXT)
+                            sketch.update(first=job['reference'], last=job['reference'])
                         path = await self.comfy.video(folder, project, sketch, job, update)
                         target[field] = path
                     job['file'] = path
@@ -245,6 +250,8 @@ async def local_only(request, handler):
         ):
             raise web.HTTPForbidden(text='请从本机工作台页面发起操作。')
     try:
+        if request.method not in {'GET', 'HEAD'} and request.content_type == 'application/json':
+            require(isinstance(await request.json(), dict), '请求须为 JSON 对象。')
         return await handler(request)
     except web.HTTPException as error:
         if request.path.startswith('/api/'):
@@ -261,7 +268,7 @@ def api(studio):
     async def index(request):
         return web.FileResponse(STATIC / 'index.html', headers={'Cache-Control': 'no-cache'})
 
-    @routes.get('/static/{name:app\\.js|onboarding\\.js|waiting\\.js|waiting\\.css|style\\.css}')
+    @routes.get('/static/{name:app\\.js|onboarding\\.js|waiting\\.js|waiting\\.css|style\\.css|autopilot\\.js|autopilot\\.css}')
     async def static(request):
         return web.FileResponse(STATIC / request.match_info['name'], headers={'Cache-Control': 'no-cache'})
 
@@ -552,9 +559,13 @@ def api(studio):
 
 
 def app_for(data):
+    from autopilot.service import Production
+    from autopilot.api import routes as production_routes
     studio = Studio(data)
+    studio.autopilot = Production(studio)
     app = web.Application(client_max_size=310 * 1024 * 1024, middlewares=[local_only])
     app.add_routes(api(studio))
+    app.add_routes(production_routes(studio.autopilot))
 
     async def lifecycle(app):
         async with ClientSession() as session:
@@ -564,6 +575,7 @@ def app_for(data):
             try:
                 yield
             finally:
+                await studio.autopilot.close()
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
                 await studio.comfy.release()

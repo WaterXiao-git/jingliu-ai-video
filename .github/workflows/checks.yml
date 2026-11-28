@@ -27,6 +27,7 @@ jobs:
       - run: python -B -m unittest discover -s tests -v
       - run: python -B deploy/doctor.py --json
       - run: node --check studio/web/app.js
+      - run: node --check studio/web/autopilot.js
       - run: node --check studio/web/onboarding.js
       - run: node --check studio/web/waiting.js
       - name: Parse Windows launcher and offline speech script

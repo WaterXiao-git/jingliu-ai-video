@@ -1,0 +1,178 @@
+"""Measurements from delivered media, not from the storyboard text."""
+import asyncio
+import difflib
+import hashlib
+import json
+import math
+import re
+from pathlib import Path
+from PIL import Image, ImageDraw, ImageStat
+import engine
+from .store import write
+
+
+async def command(*args):
+    return await asyncio.wait_for(engine.command(*args), 240)
+
+
+def normalized(value):
+    return ''.join(c.lower() for c in value if c.isalnum())
+
+
+async def evidence(studio, store, run, agents):
+    project = studio.project(run['project_id'])
+    export = run['export']
+    video = studio.media_file(project, export['file'], {'.mp4'})
+    folder = store.folder(project['id'], run['id']) / f"revision-{run['revision']}" / 'evidence'
+    folder.mkdir(parents=True, exist_ok=True)
+    info = await engine.probe(video)
+    streams = info['streams']
+    v = next((s for s in streams if s['codec_type'] == 'video'), None)
+    a = next((s for s in streams if s['codec_type'] == 'audio'), None)
+    duration = float(info['format']['duration'])
+    errors, warnings = [], []
+    if not v:
+        raise ValueError('导出结果没有视频流。')
+    expected_ratio = 9 / 16 if project['aspect'] == '9:16' else 16 / 9
+    if abs(v['width'] / v['height'] - expected_ratio) > .01:
+        errors.append('画幅不符合冻结需求。')
+    if abs(duration - run['options']['seconds']) > .15:
+        errors.append('总时长不符合冻结需求。')
+    await command('ffmpeg', '-v', 'error', '-xerror', '-i', video, '-f', 'null', '-')
+    with video.open('rb') as stream:
+        digest = await asyncio.to_thread(hashlib.file_digest, stream, 'sha256')
+    measured = dict(media_sha256=digest.hexdigest(), revision=run['revision'],
+                    duration=duration, width=v['width'], height=v['height'], decoded=True,
+                    audio_present=a is not None, errors=errors, warnings=warnings,
+                    sampling='每镜起中末帧与全片均匀每秒抽帧（最多24个额外时点）；不等同逐帧口型检测', shots=[])
+    scan = (await command('ffmpeg', '-v', 'error', '-i', video, '-vf',
+        'blackdetect=d=0.35:pix_th=0.10,freezedetect=n=-50dB:d=0.5,metadata=mode=print:file=-',
+        '-an', '-f', 'null', '-')).decode('utf-8', 'replace')
+    measured['black_events'] = [dict(kind=k, seconds=float(t)) for k, t in
+        re.findall(r'lavfi\.(black_start|black_end)=([0-9.]+)', scan)]
+    measured['freeze_events'] = [dict(kind=k, seconds=float(t)) for k, t in
+        re.findall(r'lavfi\.freezedetect\.(freeze_start|freeze_end|freeze_duration)=([0-9.]+)', scan)]
+    if measured['freeze_events']:
+        warnings.append('检测到停滞画面事件；请区分刻意静止与不应出现的冻结。')
+    if a:
+        delta = abs(float(a.get('start_time', 0)) - float(v.get('start_time', 0)))
+        measured['stream_start_delta'] = delta
+        if delta > .15:
+            errors.append('音视频流起始时间偏差超过 150ms。')
+    frames, index, offset = [], 0, 0.0
+    for shot, spec in zip(project['shots'], run['plan']['shots']):
+        agents.check()
+        length = shot['seconds']
+        times = sorted(set([.05, length / 2, max(.05, length - .08)] +
+                           [t - offset for t in range(0, int(duration) + 1, max(1, int(duration / 24)))
+                            if offset + .05 < t < offset + length - .05]))
+        row = dict(id=spec['id'], start=offset, end=offset + length, samples=[], dialogue=shot['dialogue'])
+        colors = []
+        for at in times:
+            path = folder / f'frame-{index:03d}.jpg'
+            await command('ffmpeg', '-v', 'error', '-y', '-ss', f'{offset+at:.4f}', '-i', video,
+                          '-frames:v', '1', '-vf', 'scale=360:640:force_original_aspect_ratio=decrease', '-threads', '1', path)
+            if not path.is_file():
+                errors.append(f"{spec['id']} 在 {offset+at:.2f}s 无法抽帧。")
+                continue
+            with Image.open(path) as im:
+                colors.append(ImageStat.Stat(im.convert('L')).mean[0])
+            label = f"{spec['id']} / {offset+at:.2f}s"
+            frames.append((path, label))
+            row['samples'].append(dict(time=round(offset+at, 3), file=path.name))
+            index += 1
+        if colors:
+            row['mean_luminance'] = round(sum(colors) / len(colors), 2)
+            if max(colors) < 5:
+                warnings.append(f"{spec['id']} 抽帧接近全黑，请审阅是否符合创作意图。")
+        if shot['dialogue']:
+            if not a:
+                errors.append(f"{spec['id']} 有台词但成片没有音频。")
+            else:
+                audio = folder / f"{spec['id']}.wav"
+                await command('ffmpeg', '-v', 'error', '-y', '-ss', f'{offset:.4f}', '-t', str(length),
+                              '-i', video, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', audio)
+                levels = (await command('ffmpeg', '-v', 'error', '-i', audio, '-af',
+                    'astats=metadata=1:reset=0,ametadata=print:file=-', '-f', 'null', '-')).decode('utf-8', 'replace')
+                rms = re.findall(r'lavfi\.astats\.Overall\.RMS_level=([^\s]+)', levels)
+                level = float(rms[-1]) if rms else float('-inf')
+                row['audio_rms_db'] = round(level, 2) if math.isfinite(level) else None
+                if not math.isfinite(level):
+                    errors.append(f"{spec['id']} 台词音轨完全静音或无法测量。")
+                elif level < -60:
+                    warnings.append(f"{spec['id']} 台词音量很低（{level:.1f} dB），请核对可听性。")
+                transcript_file = folder / f"{spec['id']}-asr.json"
+                if transcript_file.is_file():
+                    transcript = json.loads(transcript_file.read_text(encoding='utf-8'))['text']
+                else:
+                    transcript = await agents.transcribe(audio, length)
+                    write(transcript_file, {'text': transcript})
+                expected = ''.join(words for _, words in engine.dialogue_lines(shot['dialogue']))
+                similarity = difflib.SequenceMatcher(None, normalized(expected), normalized(transcript), autojunk=False).ratio()
+                row['speech'] = dict(expected=expected, heard=transcript, similarity=round(similarity, 3))
+                if similarity < .75:
+                    errors.append(f"{spec['id']} 实际语音与台词相似度 {similarity:.0%}，低于75%。")
+        measured['shots'].append(row)
+        offset += length
+    timeline = video.with_suffix('.timeline.json')
+    if any(s['dialogue'] for s in project['shots']):
+        if not timeline.is_file():
+            errors.append('缺少实际配音/字幕时间清单，无法证明同步。')
+        else:
+            timing = json.loads(timeline.read_text(encoding='utf-8'))
+            measured['timeline'] = timing
+            for line in timing.get('captions', []):
+                if not 0 <= line['start'] < line['end'] <= duration + .1:
+                    errors.append('字幕时间超出成片范围。')
+            if run['options']['subtitles'] and not timing.get('captions'):
+                errors.append('要求字幕但未生成字幕时间清单。')
+            for segment in timing.get('speech', []):
+                if not 0 <= segment['start'] < segment['end'] <= duration + .1:
+                    errors.append('配音时间超出成片范围。')
+            measured['sync_scope'] = 'ASR逐镜台词匹配、实际配音/字幕时间窗、流起始时间；不证明逐字强制对齐或口型同步。'
+    else:
+        measured['sync_scope'] = '本片无台词；不适用台词同步检测。'
+    sheets = []
+    for start in range(0, len(frames), 6):
+        sheet = Image.new('RGB', (1080, 1360), '#10141f')
+        draw = ImageDraw.Draw(sheet)
+        for n, (path, label) in enumerate(frames[start:start+6]):
+            with Image.open(path) as im:
+                im.thumbnail((354, 632))
+                x, y = n % 3 * 360, n // 3 * 680
+                sheet.paste(im, (x + (360 - im.width) // 2, y + 28))
+                draw.text((x + 8, y + 8), label, fill='white')
+        path = folder / f'contact-{start//6:02d}.jpg'
+        sheet.save(path, quality=88)
+        sheets.append(path)
+    # Provide canonical references as actual images too, so identity checking
+    # does not rely on a character's name or on a generated prompt alone.
+    references = [a for a in project['assets'] if a.get('image')]
+    measured['reference_labels'] = [{'id': a['id'], 'name': a['name']} for a in references]
+    for start in range(0, len(references), 6):
+        sheet = Image.new('RGB', (1080, 1360), '#182436')
+        draw = ImageDraw.Draw(sheet)
+        for n, asset in enumerate(references[start:start+6]):
+            source = studio.media_file(project, asset['image'], {'.png', '.jpg', '.jpeg', '.webp'})
+            with Image.open(source) as original:
+                im = original.convert('RGB'); im.thumbnail((354, 632))
+                x, y = n % 3 * 360, n // 3 * 680
+                sheet.paste(im, (x + (360-im.width)//2, y+28))
+                draw.text((x+8, y+8), 'REF ' + asset['id'], fill='white')
+        path = folder / f'reference-{start//6:02d}.jpg'
+        sheet.save(path, quality=90)
+        sheets.append(path)
+    if not sheets:
+        errors.append('没有可审阅的真实画面。')
+    measured['passed'] = not errors
+    write(folder / 'metrics.json', measured)
+    return measured, sheets
+
+
+async def last_frame(studio, project, shot):
+    path = studio.media_file(project, shot['clip'], {'.mp4'})
+    target = studio.folder(project['id']) / f"assets/{__import__('uuid').uuid4().hex}.png"
+    duration = float((await engine.probe(path))['format']['duration'])
+    await command('ffmpeg', '-v', 'error', '-y', '-ss', str(max(0, min(duration, shot['seconds']) - .1)),
+                  '-i', path, '-frames:v', '1', '-threads', '1', target)
+    return 'assets/' + target.name

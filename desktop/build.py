@@ -10,15 +10,16 @@ import sys
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = '0.1.5-preview.4'
-SKILL_FILES = ('SKILL.md', 'scripts/jingliu.py', 'references/api.md', 'references/clients.md', 'references/deploy.md')
+VERSION = '0.2.0-preview.1'
+SKILL_FILES = ('SKILL.md', 'scripts/jingliu.py', 'scripts/jingliu_autopilot.py', 'references/api.md',
+               'references/clients.md', 'references/deploy.md', 'references/autopilot.md')
 ICON_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 # Explicit distribution roots: never scoop up an installed runtime or user files.
-INCLUDE = ('deploy', 'deploy/vendor', 'deploy/acceptance_guard', 'studio/web', 'studio/demo', 'workflows', 'scripts')
+INCLUDE = ('deploy', 'deploy/vendor', 'deploy/acceptance_guard', 'studio/web', 'studio/demo', 'studio/autopilot', 'workflows', 'scripts')
 EXTENSIONS = {'.py', '.ps1', '.yaml', '.txt', '.json', '.js', '.css', '.html', '.png', '.zip', '.modelfile'}
 FILES = ('studio/studio.py', 'studio/engine.py', 'studio/local_speech.ps1', 'README.md',
          'LICENSE', 'NOTICE.md', 'docs/assets/jingliu-logo.png', 'docs/installation.md',
-         'docs/startup.md', 'docs/desktop.md', 'docs/MINIMAX-H3-LICENSE.txt', '打开镜流.cmd') + tuple('.agents/skills/jingliu-video/' + name for name in SKILL_FILES)
+         'docs/startup.md', 'docs/desktop.md', 'docs/autopilot.md', 'docs/MINIMAX-H3-LICENSE.txt', '打开镜流.cmd') + tuple('.agents/skills/jingliu-video/' + name for name in SKILL_FILES)
 
 
 def payload_files(root=ROOT):
@@ -26,6 +27,8 @@ def payload_files(root=ROOT):
     for directory in INCLUDE:
         candidates = (root / directory).glob('*') if directory == 'deploy' else (root / directory).rglob('*')
         paths.update(p for p in candidates if p.is_file() and p.suffix.lower() in EXTENSIONS
+                     and (directory != 'studio/autopilot' or
+                          (p.parent == root / directory and p.suffix == '.py'))
                      and not any(part.startswith('.') or part in ('__pycache__', 'models', 'projects', 'downloads', 'data', 'runtime')
                                  for part in p.relative_to(root).parts))
     return sorted(paths, key=lambda p: p.relative_to(root).as_posix())
