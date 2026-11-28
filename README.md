@@ -40,7 +40,9 @@
 
 视频引擎使用 **ComfyUI + MiniMax H3**，成片处理使用 **FFmpeg**。本地编剧使用可选的 **Ollama + Qwen2.5 7B**。中文离线配音使用 Windows 已安装的中文系统声线，另保留联网 Edge TTS 声线供选择。具体版本与文件校验值随仓库固定。[部署清单](deploy/deploy-spec.yaml)
 
-### 多 Agent 自动创作（源码新功能）
+### 多 Agent 自动创作（预览版）
+
+使用 **0.2.0-preview.1** 或更新版本：[Gitee 预览版下载](https://gitee.com/xiao-ming-jun/jingliu-ai-video/releases/tag/v0.2.0-preview.1) · [GitHub 下载镜像](https://github.com/WaterXiao-git/jingliu-ai-video/releases/tag/v0.2.0-preview.1)。下面的旧版 Windows 下载仍保留给原有逐镜工作流用户。
 
 打开 **多 Agent 创作 → 模型与预算**，填写 API Key，再输入模糊想法。创意顾问会先补全需求，等你确认后，团队才开始在独立项目中生成参考图、镜头、配音和字幕。导演逐项核对，独立观众看实际抽帧并结合媒体检测与 ASR 审阅；未通过会定向返工，达到预算上限则保留候选片和反馈。
 
