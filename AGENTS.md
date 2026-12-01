@@ -8,6 +8,7 @@
 2. 阅读 `.agents/skills/ai-video-deployer/SKILL.md`，在目标电脑上运行只读配置与磁盘检查，发现并复用已有环境。使用部署器准备实际安装计划，按用户已有授权和所需许可完成安装。
 3. 用部署器的 `verify --video` 完成真实本地镜头与导出验证，再通过 `.agents/skills/jingliu-video/SKILL.md` 操作工作台。已有部署可先核对其运行记录；ComfyUI 冷启动尚未完成不等于必须换用其他后端。
 4. 仓库已下载、Skill 已导入、EXE 已打开、安装计划已生成，都不能单独证明模型已安装或推理在用户本机执行。依据本机模型文件、部署验证记录及实际生成任务说明状态。
+5. 在拉取仓库之前开始的聊天，也应显式读取本文件和部署 Skill，不能假定新目录的指引已自动加载。先用 `python -B deploy/installer.py readiness --target <实际安装目录> --json` 区分未安装、文件不完整、待验收和已有验收。退出码 2 表示需要部署或验证，不是云端切换信号。具体步骤及可转发指令见 `docs/codex-local-install.md`。
 
 ## 本地生成未就绪时停止并说明
 

@@ -124,6 +124,9 @@ class TestServiceEndpoints(CliTestBase):
         self.assertEqual(result.returncode, 1)
         self.assertIn('无法连接工作台', result.stderr)
         self.assertIn('打开镜流', result.stderr)
+        self.assertIn('readiness', result.stderr)
+        self.assertIn('--target', result.stderr)
+        self.assertIn('不要因连接失败改用收费云端视频', result.stderr)
 
 
 class TestProjectEdit(CliTestBase):

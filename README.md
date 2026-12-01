@@ -258,6 +258,8 @@ Subtle body movement, soft blue ambient light, consistent character appearance.
 
 ## 交给 Agent 部署
 
+**使用 Codex：复制[完整本机安装指令](docs/codex-local-install.md#直接发给-codex-的指令)**，可直接发给对方 Codex。新版部署器提供 `readiness` 只读检查，区分模型未安装与待验证；真实视频验收会保留任务与样片记录。不要把“已拉取仓库”当作“已部署模型”。
+
 将仓库链接和下面的任务发给具备本机终端权限的 Agent。
 
 > 请拉取 https://gitee.com/xiao-ming-jun/jingliu-ai-video ，阅读仓库中的 ai-video-deployer Skill。先做只读硬件与磁盘检查，并用 Doctor 的 --network 逐项检查模型来源。给出安装位置、下载预算、可复用环境和配置差距。等我确认计划后，执行安装和真实视频验证，最后打开工作台并教我完成示例项目。

@@ -37,6 +37,8 @@ description: 操作镜流（Jingliu）本地 AI 视频工作台，部署模型�
 
 ## 第 0 步：确认工作台可用
 
+仓库中先运行 `python -B deploy/installer.py readiness --target <实际安装目录> --json`。退出码 2 表示需要本机安装、修复或 `verify --video`，不允许改用云端视频。状态只核对已有本机文件与验收记录，不能代替当前硬件检测或实时服务状态；仅拿到仓库链接的 Codex 应先显式读取根目录 AGENTS.md 和 `docs/codex-local-install.md`。
+
 ```bash
 python scripts/jingliu.py status
 ```

@@ -17,7 +17,9 @@ ICON_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 # Explicit distribution roots: never scoop up an installed runtime or user files.
 INCLUDE = ('deploy', 'deploy/vendor', 'deploy/acceptance_guard', 'studio/web', 'studio/demo', 'studio/autopilot', 'workflows', 'scripts')
 EXTENSIONS = {'.py', '.ps1', '.yaml', '.txt', '.json', '.js', '.css', '.html', '.png', '.zip', '.modelfile'}
-FILES = ('studio/studio.py', 'studio/engine.py', 'studio/local_speech.ps1', 'README.md',
+FILES = ('studio/studio.py', 'studio/engine.py', 'studio/local_speech.ps1', 'README.md', 'AGENTS.md',
+         'docs/codex-local-install.md', '.agents/skills/ai-video-deployer/SKILL.md',
+         '.agents/skills/ai-video-deployer/references/clients.md',
          'studio/autopilot/public-experience.json', 'docs/third-party/FETV.md',
          'LICENSE', 'NOTICE.md', 'docs/assets/jingliu-logo.png', 'docs/installation.md',
          'docs/startup.md', 'docs/desktop.md', 'docs/autopilot.md', 'docs/MINIMAX-H3-LICENSE.txt', '打开镜流.cmd') + tuple('.agents/skills/jingliu-video/' + name for name in SKILL_FILES)

@@ -63,7 +63,10 @@ def request(method, path, body=None, raw=None, headers=None, timeout=30, base=DE
     except (urllib.error.URLError, OSError) as error:
         raise ApiError(
             f"无法连接工作台 {url}（{getattr(error, 'reason', str(error))}）。"
-            "请确认镜流已启动：运行 python -B deploy/installer.py start，或双击「打开镜流」。"
+            "先在仓库运行 python -B deploy/installer.py readiness --target <实际安装目录> --json。"
+            "未安装则执行本机检测、plan/install 和 verify --video；已验证则使用相同 --target 启动，"
+            "或双击「打开镜流」。独立 Skill 请阅读 references/deploy.md。"
+            "不要因连接失败改用收费云端视频工具。"
         ) from error
     if not text:
         return None

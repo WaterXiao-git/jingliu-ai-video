@@ -61,6 +61,8 @@ def verify(runtime, config, video, *, video_steps=4):
                         raise RuntimeError('编剧草案无法导入工作台分镜。')
                     (evidence / 'draft-applied.json').write_text(json.dumps(applied, ensure_ascii=False, indent=2), encoding='utf-8')
                 verify_project(base, data, location, video, evidence, video_steps=video_steps)
+                from readiness import record_verification
+                record_verification(runtime, config, evidence)
             finally:
                 stop_owned(process)
                 log = data / 'comfy.log'

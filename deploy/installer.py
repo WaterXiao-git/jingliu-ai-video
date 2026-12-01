@@ -489,7 +489,7 @@ def start(runtime, config, foreground=True, *, data=None):
 
 def main():
     parser = argparse.ArgumentParser(description='镜流本地部署工具')
-    parser.add_argument('action', choices=('plan', 'install', 'start', 'verify', 'status'))
+    parser.add_argument('action', choices=('plan', 'install', 'start', 'verify', 'status', 'readiness'))
     parser.add_argument('--target', type=Path, default=DEFAULT_TARGET)
     parser.add_argument('--reuse-comfy', type=Path)
     parser.add_argument('--with-ollama', action='store_true', help='安装隔离的 Ollama 和 qwen2.5:7b')
@@ -504,6 +504,11 @@ def main():
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(encoding='utf-8')
     try:
+        if args.action == 'readiness':
+            from readiness import inspect_local
+            report = inspect_local(args.target)
+            print_json(report)
+            return 0 if report['ready'] else 2
         if args.action in ('plan', 'install'):
             if not 1024 <= args.port <= 65535 or args.port in (SPEC['ports']['comfy'], SPEC['ports']['ollama']):
                 raise RuntimeError('请选择不同于引擎端口的工作台端口，范围 1024–65535。')
@@ -541,4 +546,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
