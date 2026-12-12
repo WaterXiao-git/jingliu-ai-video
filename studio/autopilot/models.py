@@ -40,9 +40,12 @@ class Agents:
         usage['cost_usd'] = round(usage['cost_usd'] + cost - reserved_cost, 6)
         self.store.save(self.run)
 
-    async def call(self, role, system, context, validate, images=(), profile='text', cache=True):
+    async def call(self, role, system, context, validate, images=(), profile='text', cache=True, worker=False):
         self.check()
         conf = self.run['providers'][profile]
+        if worker and profile == 'text' and conf.get('worker_model'):
+            conf = dict(conf, model=conf['worker_model'], input_price=conf['worker_input_price'],
+                        output_price=conf['worker_output_price'], thinking=False)
         key = self.config.key(profile)
         if not key and urlsplit(conf['base_url']).hostname not in ('localhost', '127.0.0.1'):
             raise RuntimeError(f'请先填写 {profile} 模型的 API Key。')
@@ -70,7 +73,7 @@ class Agents:
                 reserved_tokens = len(payload_text) + len(system) + max_output + 2500 * len(images)
                 reserved_cost = ((reserved_tokens - max_output) * conf['input_price'] + max_output * conf['output_price']) / 1e6
                 self.reserve(profile, reserved_tokens, reserved_cost)
-                self.store.event(self.run, 'director', role, 'assigned', {'profile': profile, 'attempt': attempt + 1})
+                self.store.event(self.run, 'director', role, 'assigned', {'profile': profile, 'model':conf['model'], 'attempt': attempt + 1})
                 payload = dict(model=conf['model'], messages=messages, stream=False,
                                response_format={'type': 'json_object'}, max_tokens=max_output)
                 if urlsplit(conf['base_url']).hostname == 'api.deepseek.com':

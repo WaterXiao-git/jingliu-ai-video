@@ -107,7 +107,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         from aiohttp import web
         from aiohttp.test_utils import TestClient, TestServer
         self.tmp=tempfile.TemporaryDirectory(); self.data=Path(self.tmp.name)
-        self.calls=[]; self.contexts={}; self.audience_count=0; self.reject_first=False; self.always_reject=False
+        self.calls=[]; self.models_seen=[]; self.worker_reject=False; self.contexts={}; self.audience_count=0; self.technical_retry=False; self.delayed_vision=False; self.vision_active=0; self.vision_max=0; self.vision_done=[]; self.director_overlap=False; self.reject_first=False; self.always_reject=False
         self.backend_calls=[]; self.hybrid=False; self.dialogue=False; self.audio_rework=False; self.use_match=False; self.reference_reuse=False; self.heard='你好信号'; self.pause_backend=False
         self.backend_started=asyncio.Event();self.backend_release=asyncio.Event()
         self.pause_model=False;self.model_started=asyncio.Event();self.model_release=asyncio.Event();self.invalid_learning=False;self.asr_calls=0
@@ -115,7 +115,15 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
             body=await request.json(); system=body['messages'][0]['content']; role=system.split('\n',1)[0][5:]
             content=body['messages'][1]['content']
             if isinstance(content,list): content=content[0]['text']
-            context=json.loads(content); self.calls.append(role); self.contexts[role]=copy.deepcopy(context)
+            context=json.loads(content); self.calls.append(role); self.models_seen.append((role,body['model'])); self.contexts[role]=copy.deepcopy(context)
+            if self.delayed_vision and (role.endswith('-media-supervisor') or role in ('director-final','audience')):
+                self.vision_active+=1
+                self.vision_max=max(self.vision_max,self.vision_active)
+                if role=='director-final':
+                    self.director_overlap=sum(r.endswith('-media-supervisor') for r in self.vision_done)<5
+                await asyncio.sleep(.06)
+                self.vision_active-=1
+                self.vision_done.append(role)
             if role=='expander' and self.pause_model:
                 self.pause_model=False;self.model_started.set();await self.model_release.wait()
             if role=='expander': result=BRIEF
@@ -139,7 +147,9 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
                 if context.get('feedback'):
                     result['patches']=[dict(id='S1',dialogue='旁白：新的信号')] if (role=='sound' and self.audio_rework) else [
                         dict(id='S1',prompt=context['plan']['shots'][0]['prompt']+' Warm light, clearly visible robot.')]
-            elif role.endswith('supervisor'): result={'passed':True,'issues':[]}
+            elif role.endswith('supervisor'):
+                failed=self.worker_reject and role=='camera-supervisor' and self.calls.count(role)==1
+                result={'passed':not failed,'issues':['摄影方案需补足构图'] if failed else []}
             else:
                 result=dict(scores={k:92 for k in c.DIMENSIONS},requirements=[dict(id=r['id'],met=True,evidence='S1/S2 真实抽帧可见机器人及信号') for r in BRIEF['requirements']],issues=[],summary='画面和节奏符合需求。')
                 if role=='audience':
@@ -156,7 +166,8 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         async def asr(request):
             reader=await request.multipart(); field=await reader.next(); audio=await field.read()
             self.assertTrue(audio.startswith(b'RIFF'));self.asr_calls+=1
-            return web.json_response({'text':'新的信号' if self.audio_rework and self.asr_calls==3 else self.heard})
+            heard='错误的声音' if self.technical_retry and self.asr_calls==1 else self.heard
+            return web.json_response({'text':'新的信号' if self.audio_rework and self.asr_calls==3 else heard})
         mock=web.Application();mock.router.add_post('/chat/completions',completion);mock.router.add_get('/models',models);mock.router.add_post('/asr',asr)
         self.provider=TestServer(mock);await self.provider.start_server()
         async def fake_video(comfy,folder,project,shot,job,update):
@@ -197,7 +208,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
     def route(self,run): return f"/api/projects/{run['project_id']}/autopilot/runs/{run['id']}"
 
     async def create(self, **options):
-        response=await self.post(f"/api/projects/{self.source['id']}/autopilot/runs",dict(idea='机器人收到信号',topic='科普',seconds=4,shot_count=2,audio=options.get('audio','silent'),quality='quick',reuse_reference=options.get('reuse_reference',False),hybrid_render=options.get('hybrid_render',False)))
+        response=await self.post(f"/api/projects/{self.source['id']}/autopilot/runs",dict(idea='机器人收到信号',topic='科普',seconds=4,shot_count=2,audio=options.get('audio','silent'),quality='quick',reuse_reference=options.get('reuse_reference',False),hybrid_render=options.get('hybrid_render',False),technical_first=options.get('technical_first',False)))
         self.assertEqual(response.status,200);return await response.json()
 
     async def test_no_generation_before_confirmation_and_frozen_contract(self):
@@ -479,6 +490,100 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(synthesized,['你好信号','新的信号','你好信号'])
 
     @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
+    async def test_technical_first_retake_skips_failed_visual_review_and_preserves_dialogue(self):
+        import engine
+        self.dialogue=True;self.technical_retry=True;self.delayed_vision=True
+        take=[]
+        async def tone(words,voice,path):
+            take.append(words)
+            await engine.command('ffmpeg','-v','error','-y','-f','lavfi','-i',
+                f'sine=frequency={440+110*len(take)}:duration=0.6','-ar','16000','-c:a','pcm_s16le',path)
+        with patch('engine.synthesize',tone):
+            run=await self.wait(await self.create(audio='tts',technical_first=True),{'awaiting_confirmation'})
+            await self.post(self.route(run)+'/confirm',dict(version=run['brief_version'],brief=run['brief']))
+            finished=await self.wait(run,{'done'})
+        self.assertEqual(finished['revision'],1)
+        self.assertEqual(finished['audio_only_shots'],['S1'])
+        self.assertEqual(finished['dirty_shots'],[])
+        self.assertEqual(len(self.backend_calls),4)
+        self.assertEqual(self.calls.count('sound'),1)
+        self.assertEqual(self.audience_count,1)
+        self.assertFalse(finished['reports'][0]['passed'])
+        self.assertIsNone(finished['reports'][0]['audience'])
+        self.assertEqual(finished['reports'][0]['technical']['technical_issues'][0]['shot_ids'],['S1'])
+        self.assertTrue(finished['reports'][1]['passed'])
+        self.assertTrue(all(s['dialogue']=='旁白：你好信号' for s in finished['plan']['shots']))
+        self.assertEqual(len(self.vision_done),7)
+        self.assertLessEqual(self.vision_max,3)
+        self.assertTrue(self.director_overlap)
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
+    async def test_technical_first_never_delivers_persistently_rejected_candidate(self):
+        import engine
+        self.dialogue=True;self.heard='完全不符的语音'
+        await self.post('/api/autopilot/config',{'limits':{'max_revisions':1}})
+        async def tone(words,voice,path):
+            await engine.command('ffmpeg','-v','error','-y','-f','lavfi','-i','sine=frequency=440:duration=0.6',
+                                 '-ar','16000','-c:a','pcm_s16le',path)
+        with patch('engine.synthesize',tone):
+            run=await self.wait(await self.create(audio='tts',technical_first=True),{'awaiting_confirmation'})
+            await self.post(self.route(run)+'/confirm',dict(version=run['brief_version'],brief=run['brief']))
+            finished=await self.wait(run,{'needs_attention'})
+        self.assertEqual(finished['revision'],1)
+        self.assertEqual(len(self.backend_calls),4)
+        self.assertEqual(self.audience_count,0)
+        self.assertNotIn('delivery',finished)
+        self.assertTrue(finished['review_exhausted'])
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
+    async def test_technical_first_silence_skips_asr_and_vision(self):
+        import engine
+        self.dialogue=True
+        async def silence(words,voice,path):
+            await engine.command('ffmpeg','-v','error','-y','-f','lavfi','-i','anullsrc=r=16000:cl=mono',
+                                 '-t','0.6','-c:a','pcm_s16le',path)
+        await self.post('/api/autopilot/config',{'limits':{'max_revisions':0}})
+        with patch('engine.synthesize',silence):
+            run=await self.wait(await self.create(audio='tts',technical_first=True),{'awaiting_confirmation'})
+            await self.post(self.route(run)+'/confirm',dict(version=run['brief_version'],brief=run['brief']))
+            finished=await self.wait(run,{'needs_attention'})
+        self.assertEqual(self.asr_calls,0)
+        self.assertEqual(self.audience_count,0)
+        self.assertNotIn('delivery',finished)
+        self.assertIsNone(finished['reports'][0]['technical']['shots'][0]['speech']['heard'])
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
+    async def test_exact_review_evidence_resume_and_mutation(self):
+        import engine
+        from autopilot import media
+        import studio
+        from unittest.mock import Mock, AsyncMock
+        run=await self.wait(await self.create(),{'awaiting_confirmation'})
+        await self.post(self.route(run)+'/confirm',dict(version=run['brief_version'],brief=run['brief']))
+        finished=await self.wait(run,{'done'})
+        st=studio.Studio(self.data); store=Store(st.data)
+        try:
+            agent=Mock()
+            with patch('engine.probe',AsyncMock(side_effect=AssertionError('cache should not probe'))):
+                metrics,sheets=await media.evidence(st,store,finished,agent)
+            self.assertEqual(metrics,finished['reports'][0]['technical'])
+            self.assertTrue(sheets)
+            original=sheets[0].read_bytes()
+            sheets[0].write_bytes(b'corrupted evidence')
+            second,second_sheets=await media.evidence(st,store,finished,agent)
+            self.assertTrue(second['passed'])
+            self.assertNotEqual(second_sheets[0].read_bytes(),b'corrupted evidence')
+            self.assertEqual(second['media_sha256'],metrics['media_sha256'])
+            project=st.project(finished['project_id'])
+            video=st.media_file(project,finished['export']['file'],{'.mp4'})
+            before=await media.evidence_identity(st,project,finished,video)
+            video.with_suffix('.timeline.json').write_text('{}',encoding='utf-8')
+            after=await media.evidence_identity(st,project,finished,video)
+            self.assertNotEqual(before,after)
+        finally:
+            store.close()
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
     async def test_actual_audio_and_timing_are_checked_even_when_visual_agents_approve(self):
         import engine
         self.dialogue=True;self.heard='与要求完全无关的错误语音'
@@ -511,6 +616,23 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         technical=finished['reports'][0]['technical']
         self.assertTrue(any('完全静音' in s for s in technical['errors']))
         self.assertNotIn('delivery',finished)
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
+    async def test_worker_model_is_optional_and_rejected_proposal_escalates(self):
+        self.worker_reject=True
+        response=await self.post('/api/autopilot/config',{'text':{'worker_model':'fixture-small',
+            'worker_input_price':.01,'worker_output_price':.02}})
+        self.assertEqual(response.status,200)
+        run=await self.wait(await self.create(),{'awaiting_confirmation'})
+        await self.post(self.route(run)+'/confirm',dict(version=run['brief_version'],brief=run['brief']))
+        finished=await self.wait(run,{'done'})
+        self.assertEqual([model for role,model in self.models_seen if role=='camera'],['fixture-small','fixture'])
+        self.assertEqual([model for role,model in self.models_seen if role=='camera-supervisor'],['fixture','fixture'])
+        for role in ('writer','scene','continuity','sound'):
+            self.assertIn((role,'fixture-small'),self.models_seen)
+        for role in ('director-plan','director-reconcile','director-final','audience','expander'):
+            self.assertIn((role,'fixture'),self.models_seen)
+        self.assertTrue(finished['reports'][0]['passed'])
 
     async def test_cached_specialist_patch_preserves_its_effect(self):
         root=self.data/'cache-check';store=Store(root);cf=Config(store.root)

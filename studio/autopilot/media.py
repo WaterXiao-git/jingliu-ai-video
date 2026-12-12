@@ -9,7 +9,7 @@ import re
 import shutil
 import tempfile
 from pathlib import Path
-from PIL import Image, ImageDraw, ImageStat
+from PIL import Image, ImageDraw, ImageStat, __version__ as PIL_VERSION
 import engine
 from .store import write
 
@@ -98,18 +98,93 @@ async def batch_frames(video, folder, timestamps, stream):
         return {}
 
 
+def sha256_file(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+async def evidence_identity(studio, project, run, video):
+    """Exact same revision only. No reuse across projects or changed media."""
+    try:
+        versions = [(await command(binary, '-version')).decode('utf-8','replace')
+                    for binary in ('ffmpeg','ffprobe')]
+        names = [video, video.with_suffix('.timeline.json'), video.with_suffix('.srt')]
+        refs = [studio.media_file(project, a['image'], {'.png','.jpg','.jpeg','.webp'})
+                for a in project['assets'] if a.get('image')]
+        identities = await asyncio.to_thread(lambda: [sha256_file(p) if p.is_file() else None for p in names+refs])
+        return hashlib.sha256(json.dumps(dict(schema='review-evidence-v1', media=identities,
+            project=project['id'], aspect=project['aspect'], shots=project['shots'],
+            assets=project['assets'], revision=run['revision'], plan=run['plan'], options=run['options'],
+            asr=run['providers']['asr'], versions=versions, pillow=PIL_VERSION,
+            batch=os.environ.get('JINGLIU_BATCH_EVIDENCE') == '1'), sort_keys=True,
+            ensure_ascii=False).encode()).hexdigest()
+    except (OSError, RuntimeError, TimeoutError, TypeError, ValueError, KeyError):
+        return None
+
+
+def restore_evidence(folder, identity):
+    if identity is None:
+        return None
+    try:
+        receipt = json.loads((folder/'receipt.json').read_text(encoding='utf-8'))
+        if receipt.get('identity') != identity or not isinstance(receipt.get('files'),dict):
+            return None
+        for name, digest in receipt['files'].items():
+            if not isinstance(name,str) or Path(name).name != name:
+                return None
+            path=folder/name
+            if path.is_symlink() or not path.is_file() or sha256_file(path) != digest:
+                return None
+        if 'metrics.json' not in receipt['files']:
+            return None
+        metrics=json.loads((folder/'metrics.json').read_text(encoding='utf-8'))
+        if metrics.get('passed') is not True:
+            return None
+        sheets=receipt['sheets']
+        if not sheets or not all(n in receipt['files'] and re.fullmatch(r'(contact|reference)-[0-9]+\.jpg',n) for n in sheets):
+            return None
+        return metrics, [folder/n for n in sheets]
+    except (OSError, TypeError, KeyError, ValueError, AttributeError):
+        return None
+
+
+def save_evidence_receipt(folder, identity, sheets):
+    if identity is None:
+        return
+    try:
+        # Hash the actual evidence artifacts including source frames, audio and
+        # transcript receipts. A partial or edited artifact invalidates reuse.
+        files = {p.name:sha256_file(p) for p in folder.iterdir()
+                 if p.is_file() and not p.is_symlink() and p.name != 'receipt.json'}
+        write(folder/'receipt.json', {'identity':identity,'files':files,'sheets':[p.name for p in sheets]})
+    except OSError:
+        pass
+
+
 async def evidence(studio, store, run, agents):
     project = studio.project(run['project_id'])
     export = run['export']
     video = studio.media_file(project, export['file'], {'.mp4', '.mov', '.mkv', '.webm'} if run.get('kind') == 'learning' else {'.mp4'})
     folder = store.folder(project['id'], run['id']) / f"revision-{run['revision']}" / 'evidence'
     folder.mkdir(parents=True, exist_ok=True)
+    identity = await evidence_identity(studio, project, run, video) if run.get('kind') != 'learning' else None
+    cached = await asyncio.to_thread(restore_evidence, folder, identity)
+    if cached:
+        agents.check()
+        store.event(run,'system','director','technical_evidence_reused',{'revision':run['revision']})
+        return cached
+    # Do not permit an incomplete rewrite to retain an older passing receipt.
+    (folder/'receipt.json').unlink(missing_ok=True)
     info = await engine.probe(video)
     streams = info['streams']
     v = next((s for s in streams if s['codec_type'] == 'video'), None)
     a = next((s for s in streams if s['codec_type'] == 'audio'), None)
     duration = float(info['format']['duration'])
-    errors, warnings = [], []
+    errors, warnings, technical_issues = [], [], []
+    def shot_error(spec, message, owner, *, audio_retake=False):
+        errors.append(message)
+        technical_issues.append(dict(owner=owner, shot_ids=[spec['id']], message=message,
+                                     audio_retake=audio_retake))
     if not v:
         raise ValueError('导出结果没有视频流。')
     expected_ratio = (v['width'] / v['height'] if run.get('kind') == 'learning' else
@@ -123,7 +198,7 @@ async def evidence(studio, store, run, agents):
         digest = await asyncio.to_thread(hashlib.file_digest, stream, 'sha256')
     measured = dict(media_sha256=digest.hexdigest(), revision=run['revision'],
                     duration=duration, width=v['width'], height=v['height'], decoded=True,
-                    audio_present=a is not None, errors=errors, warnings=warnings,
+                    audio_present=a is not None, errors=errors, warnings=warnings, technical_issues=technical_issues,
                     sampling='每镜起中末帧与全片均匀每秒抽帧（最多24个额外时点）；不等同逐帧口型检测', shots=[])
     scan = (await command('ffmpeg', '-v', 'error', '-i', video, '-vf',
         'blackdetect=d=0.35:pix_th=0.10,freezedetect=n=-50dB:d=0.5,metadata=mode=print:file=-',
@@ -168,7 +243,7 @@ async def evidence(studio, store, run, agents):
                 await command('ffmpeg', '-v', 'error', '-y', '-ss', f'{offset+at:.4f}', '-i', video,
                               '-frames:v', '1', '-vf', 'scale=360:640:force_original_aspect_ratio=decrease', '-threads', '1', path)
             if not path.is_file():
-                errors.append(f"{spec['id']} 在 {offset+at:.2f}s 无法抽帧。")
+                shot_error(spec, f"{spec['id']} 在 {offset+at:.2f}s 无法抽帧。", 'camera')
                 continue
             with Image.open(path) as im:
                 colors.append(ImageStat.Stat(im.convert('L')).mean[0])
@@ -182,7 +257,7 @@ async def evidence(studio, store, run, agents):
                 warnings.append(f"{spec['id']} 抽帧接近全黑，请审阅是否符合创作意图。")
         if shot['dialogue']:
             if not a:
-                errors.append(f"{spec['id']} 有台词但成片没有音频。")
+                shot_error(spec, f"{spec['id']} 有台词但成片没有音频。", 'sound', audio_retake=True)
             else:
                 audio = folder / f"{spec['id']}.wav"
                 await command('ffmpeg', '-v', 'error', '-y', '-ss', f'{offset:.4f}', '-t', str(length),
@@ -190,16 +265,22 @@ async def evidence(studio, store, run, agents):
                 level = await rms_level(audio)
                 row['audio_rms_db'] = level
                 if level is None:
-                    errors.append(f"{spec['id']} 台词音轨完全静音或无法测量。")
+                    shot_error(spec, f"{spec['id']} 台词音轨完全静音或无法测量。", 'sound', audio_retake=True)
                 elif level < -60:
                     warnings.append(f"{spec['id']} 台词音量很低（{level:.1f} dB），请核对可听性。")
-                transcript, evidence_key = await transcript_evidence(store, run, agents, audio, length, spec['id'])
-                write(folder / f"{spec['id']}-asr.json", {'text': transcript, **evidence_key})
                 expected = ''.join(words for _, words in engine.dialogue_lines(shot['dialogue']))
-                similarity = difflib.SequenceMatcher(None, normalized(expected), normalized(transcript), autojunk=False).ratio()
-                row['speech'] = dict(expected=expected, heard=transcript, similarity=round(similarity, 3))
-                if similarity < .75:
-                    errors.append(f"{spec['id']} 实际语音与台词相似度 {similarity:.0%}，低于75%。")
+                if level is None and run['options'].get('technical_first'):
+                    # A silent WAV cannot pass; don't pay a transcription model
+                    # to hallucinate words from it. Keep the failure explicit.
+                    row['speech'] = dict(expected=expected, heard=None, similarity=None, asr_skipped='完全静音或无法测量')
+                    (folder / f"{spec['id']}-asr.json").unlink(missing_ok=True)
+                else:
+                    transcript, evidence_key = await transcript_evidence(store, run, agents, audio, length, spec['id'])
+                    write(folder / f"{spec['id']}-asr.json", {'text': transcript, **evidence_key})
+                    similarity = difflib.SequenceMatcher(None, normalized(expected), normalized(transcript), autojunk=False).ratio()
+                    row['speech'] = dict(expected=expected, heard=transcript, similarity=round(similarity, 3))
+                    if similarity < .75:
+                        shot_error(spec, f"{spec['id']} 实际语音与台词相似度 {similarity:.0%}，低于75%。", 'sound', audio_retake=True)
         measured['shots'].append(row)
         offset += length
     timeline = video.with_suffix('.timeline.json')
@@ -254,6 +335,10 @@ async def evidence(studio, store, run, agents):
         errors.append('没有可审阅的真实画面。')
     measured['passed'] = not errors
     write(folder / 'metrics.json', measured)
+    if measured['passed'] and identity is not None:
+        # Ensure inputs didn't change while evidence was being measured.
+        if identity == await evidence_identity(studio, project, run, video):
+            await asyncio.to_thread(save_evidence_receipt, folder, identity, sheets)
     return measured, sheets
 
 

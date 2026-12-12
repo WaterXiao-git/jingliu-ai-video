@@ -8,7 +8,8 @@ from .store import write
 DEFAULT = {
     'public_experience': True,
     'text': {'base_url': 'https://api.deepseek.com', 'model': 'deepseek-flash',
-             'key_env': 'DEEPSEEK_API_KEY', 'thinking': False, 'input_price': 0.30, 'output_price': 1.20},
+             'key_env': 'DEEPSEEK_API_KEY', 'thinking': False, 'input_price': 0.30, 'output_price': 1.20,
+             'worker_model': '', 'worker_input_price': 0.30, 'worker_output_price': 1.20},
     'vision': {'base_url': 'https://api.deepseek.com', 'model': 'deepseek-flash',
                'key_env': 'DEEPSEEK_API_KEY', 'thinking': False, 'input_price': 0.30, 'output_price': 1.20},
     'asr': {'url': 'https://api.deepseek.com/v1/tools/asr', 'key_env': 'DEEPSEEK_API_KEY',
@@ -65,7 +66,11 @@ class Config:
                 raise ValueError('API Key 环境变量名无效。')
             if profile != 'asr' and (not isinstance(p['model'], str) or not p['model'].strip() or len(p['model']) > 120):
                 raise ValueError('请填写模型 ID。')
-            for key in ('input_price', 'output_price', 'price_per_hour'):
+            if profile == 'text' and (not isinstance(p['worker_model'], str) or len(p['worker_model']) > 120):
+                raise ValueError('协作小模型 ID 格式无效。')
+            if profile == 'text':
+                p['worker_model'] = p['worker_model'].strip()
+            for key in ('input_price', 'output_price', 'price_per_hour', 'worker_input_price', 'worker_output_price'):
                 if key in p:
                     p[key] = float(p[key])
                     if not 0 <= p[key] <= 10000:

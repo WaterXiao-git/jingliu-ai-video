@@ -123,7 +123,8 @@ class Production:
             raise ValueError('现有参考图直用仅限明确开启的快速试拍。')
         hybrid_render = body.get('hybrid_render', False)
         omit_h3_audio = body.get('omit_h3_audio', False)
-        if type(hybrid_render) is not bool or type(omit_h3_audio) is not bool:
+        technical_first = body.get('technical_first', False)
+        if any(type(v) is not bool for v in (hybrid_render, omit_h3_audio, technical_first)):
             raise ValueError('渲染优化选项须为布尔值。')
         threshold = c.number(body.get('threshold', 80), 60, 100)
         voice = body.get('voice', 'local-zh-female')
@@ -131,7 +132,7 @@ class Production:
         if voice not in engine.VOICES:
             raise ValueError('声线无效。')
         return dict(seconds=target, shot_count=count, audio=audio, quality=quality,
-                    threshold=threshold, voice=voice, subtitles=body.get('subtitles', True) is True, reuse_reference=reuse_reference, hybrid_render=hybrid_render, omit_h3_audio=omit_h3_audio)
+                    threshold=threshold, voice=voice, subtitles=body.get('subtitles', True) is True, reuse_reference=reuse_reference, hybrid_render=hybrid_render, omit_h3_audio=omit_h3_audio, technical_first=technical_first)
 
     def create(self, source_id, body):
         source = self.studio.project(source_id)
@@ -338,7 +339,10 @@ class Production:
         context = dict(self.context(run), plan=current, feedback=feedback or [])
         system = c.ROLES[role] + '\n只返回 JSON: {"patches":[{"id":"S1","字段":"修改内容"}],"messages":["给其他岗位的明确协作提醒"]}。可修改字段仅限：' + ','.join(sorted(c.FIELDS[role]))
         for attempt in range(2):
-            proposal = await agents.call(role, system, context, lambda v: c.patches(v, role, current))
+            proposal = await agents.call(role, system, context, lambda v: c.patches(v, role, current),
+                                         worker=(attempt == 0))
+            # Rejected lightweight drafts are not silently accepted: use the
+            # primary model for the second attempt, then the original gate.
             evaluation = await agents.call(role + '-supervisor',
                 '你是此岗位的独立监督员。核对输入需求、原计划和改动的专业质量与协作一致性。'
                 '只返回 JSON: {"passed":true,"issues":["具体问题"]}。有实质问题必须passed=false。',
@@ -539,8 +543,34 @@ class Production:
             run['export']['subtitle'] = 'renders/' + path.name
         self.store.save(run)
 
+    def technical_feedback(self, metrics):
+        issues = copy.deepcopy(metrics.get('technical_issues', []))
+        handled = {i['message'] for i in issues}
+        for error in metrics['errors']:
+            if error not in handled:
+                issues.append(dict(owner='sound' if any(s in error for s in ('音', '台词', '字幕')) else 'camera',
+                                   shot_ids=[], message=error))
+        return issues
+
+    def save_review(self, run, report):
+        if not run['reports'] or run['reports'][-1]['revision'] != run['revision']:
+            run['reports'].append(report)
+        else:
+            run['reports'][-1] = report
+        write(self.store.folder(run['project_id'], run['id']) / f"revision-{run['revision']}" / 'review.json', report)
+        self.store.save(run)
+
     async def review(self, run, agents):
+        started = time.monotonic()
         metrics, sheets = await media.evidence(self.studio, self.store, run, agents)
+        technical_seconds = round(time.monotonic() - started, 3)
+        if run['options'].get('technical_first') and not metrics['passed']:
+            self.save_review(run, dict(revision=run['revision'], technical=metrics, groups={}, director=None,
+                audience=None, passed=False, threshold=run['options']['threshold'], reviewed_at=time.time(),
+                performance={'technical_seconds':technical_seconds, 'vision_seconds':0.0, 'vision_deferred':True},
+                deferred_reason='技术检测未通过；本候选不进入付费/本地视觉审阅。修复后仍必须通过所有独立关卡。'))
+            self.store.event(run, 'system', 'director', 'technical_rejected', {'errors':metrics['errors']})
+            return False, self.technical_feedback(metrics)
         context = dict(self.context(run), plan=run['plan'], metrics=metrics,
                        genre_rubric=c.GENRES[run['brief']['genre']], evidence_scope=metrics['sampling'])
         # Each engineering group has its own evaluator with the same actual media.
@@ -549,34 +579,34 @@ class Production:
                 c.ROLES[role] + ' 你是该岗位的独立成片评估器，检查真实抽帧与技术测量，不能用计划冒充已实现效果。'
                 '返回 JSON: {"passed":true,"issues":["镜头ID、观察和修正建议"]}。', context, c.gate, images=sheets, profile='vision')
             return role, result
-        evaluations = dict(await collaborate(*(group(role) for role in c.ROLES)))
-        director = await agents.call('director-final', c.REVIEW_PROMPT + '\n职责：逐项核对冻结需求和全片交付。',
-                                     context, lambda v: c.review(v, run), images=sheets, profile='vision')
+        # All seven assessments are independent; share the configured concurrency
+        # semaphore rather than introducing two unnecessary serial wait waves.
         # Deliberately exclude director/group verdicts to avoid verdict anchoring.
         audience_context = dict(brief=run['brief'], options=run['options'], memory=self.context(run)['memory'],
                                 public_experiences=run.get('public_experiences', []),
                                 aspect=run['aspect'], metrics=metrics, genre_rubric=c.GENRES[run['brief']['genre']],
                                 shots=[{'id': s['id'], 'seconds': s['seconds']} for s in run['plan']['shots']])
-        audience = await agents.call('audience', c.REVIEW_PROMPT + '\n职责：作为首次观看此片的独立观众，评价观感、画面完整度、节奏和音画。',
-                                     audience_context, lambda v: c.review(v, run), images=sheets, profile='vision')
+        vision_start = time.monotonic()
+        results = await collaborate(*(group(role) for role in c.ROLES),
+            agents.call('director-final', c.REVIEW_PROMPT + '\n职责：逐项核对冻结需求和全片交付。',
+                        context, lambda v: c.review(v, run), images=sheets, profile='vision'),
+            agents.call('audience', c.REVIEW_PROMPT + '\n职责：作为首次观看此片的独立观众，评价观感、画面完整度、节奏和音画。',
+                        audience_context, lambda v: c.review(v, run), images=sheets, profile='vision'))
+        evaluations, director, audience = dict(results[:-2]), results[-2], results[-1]
         threshold = run['options']['threshold']
         def accepted(report):
             return all(v >= threshold for v in report['scores'].values()) and all(r['met'] for r in report['requirements']) and not report['issues']
         passed = metrics['passed'] and all(e['passed'] for e in evaluations.values()) and accepted(director) and accepted(audience)
         report = dict(revision=run['revision'], technical=metrics, groups=evaluations, director=director,
-                      audience=audience, passed=passed, threshold=threshold, reviewed_at=time.time())
-        if not run['reports'] or run['reports'][-1]['revision'] != run['revision']:
-            run['reports'].append(report)
-        else:
-            run['reports'][-1] = report
-        write(self.store.folder(run['project_id'], run['id']) / f"revision-{run['revision']}" / 'review.json', report)
+                      audience=audience, passed=passed, threshold=threshold, reviewed_at=time.time(),
+                      performance={'technical_seconds':technical_seconds, 'vision_seconds':round(time.monotonic()-vision_start,3), 'vision_deferred':False})
+        self.save_review(run, report)
         self.store.event(run, 'audience', 'director', 'review', dict(passed=passed, scores=audience['scores'], summary=audience['summary']))
         issues = director['issues'] + audience['issues']
         for role, result in evaluations.items():
             if not result['passed']:
                 issues.append(dict(owner=role, shot_ids=[], message='；'.join(result['issues']) or '岗位评估未通过'))
-        for error in metrics['errors']:
-            issues.append(dict(owner='sound' if any(s in error for s in ('音', '台词', '字幕')) else 'camera', shot_ids=[], message=error))
+        issues.extend(self.technical_feedback(metrics))
         if not passed and not issues:
             issues.append(dict(owner='writer', shot_ids=[], message='评分或需求未达标：' + json.dumps(
                 {'director': director, 'audience': audience}, ensure_ascii=False)))
@@ -588,6 +618,23 @@ class Production:
         self.store.save(run)
         original = run['plan']
         current = copy.deepcopy(original)
+        feedback = run['feedback']
+        if run['options'].get('technical_first') and feedback and all(
+                i.get('audio_retake') is True and i.get('shot_ids') for i in feedback
+        ) and run['options']['audio'] == 'tts':
+            ids = {sid for issue in feedback for sid in issue['shot_ids']}
+            by_id = {shot['id']:shot for shot in current['shots']}
+            lips = any(token in row['text'].casefold() for row in run['brief']['requirements']
+                       for token in ('口型','唇形','唇同步','lip sync','lip-sync','lipsync'))
+            if not lips and ids <= by_id.keys() and all(
+                    by_id[sid]['dialogue'] and all(speaker in ('旁白','解说','画外音')
+                        for speaker, _ in engine.dialogue_lines(by_id[sid]['dialogue'])) for sid in ids):
+                run['revision'] += 1
+                run.update(dirty_shots=[], audio_only_shots=sorted(ids))
+                self.store.event(run,'sound','director','audio_retake',{'shot_ids':sorted(ids),'preserve_dialogue':True})
+                write(self.store.folder(run['project_id'], run['id']) / f"revision-{run['revision']}" / 'plan.json', current)
+                self.store.save(run)
+                return
         dirty, audio_requested = set(), set()
         all_ids = {shot['id'] for shot in current['shots']}
         for role in c.ROLES:
