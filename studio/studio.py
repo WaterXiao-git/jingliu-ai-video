@@ -18,6 +18,7 @@ from aiohttp import ClientSession, web
 from PIL import Image
 
 import engine
+import image_backend
 import performance
 
 HERE = Path(__file__).resolve().parent
@@ -229,9 +230,11 @@ class Studio:
                         if job.get('reference'):
                             self.media_file(project, job['reference'], IMAGE_EXT)
                             sketch.update(first=job['reference'], last=job['reference'])
-                        path = await self.comfy.video(folder, project, sketch, job, update)
+                        path = await self.comfy.sketch(folder, project, sketch, job, update)
                         target[field] = path
                     job['file'] = path
+                elif job['kind'] == 'speech_preflight':
+                    await engine.preflight_speech(folder, project, job, update)
                 elif job['kind'] == 'draft':
                     update(20, 'Ollama 正在编写剧本与分镜')
                     project['draft'] = await engine.draft(self.session, project, **job['options'])
@@ -313,7 +316,8 @@ def api(studio):
                                   'models': [item['name'] for item in (ollama or {}).get('models', [])],
                                   'ollama': ollama is not None, 'voices': engine.VOICES,
                                   'community': os.environ.get('JINGLIU_COMMUNITY', ''),
-                                  'h3_confirmed': bool(os.environ.get('JINGLIU_REGION'))})
+                                  'h3_confirmed': bool(os.environ.get('JINGLIU_REGION')),
+                                  'image_renderer': 'native_configured' if image_backend.configured_checkpoint() else 'h3'})
 
     @routes.get('/api/identity')
     async def identity(request):
@@ -583,7 +587,7 @@ def api(studio):
             studio.save_job(job)
             studio.wake.set()
             return web.json_response(job)
-        fields = {key: copy.deepcopy(job[key]) for key in ('shot_id', 'asset_id', 'label', 'options', 'steps', 'reference') if key in job}
+        fields = {key: copy.deepcopy(job[key]) for key in ('shot_id', 'asset_id', 'label', 'options', 'steps', 'reference', 'renderer', 'image_checkpoint', 'seed', 'speech_preflight', 'speech_shots', 'voice') if key in job}
         return web.json_response(studio.enqueue(project, job['kind'], **fields))
 
     return routes

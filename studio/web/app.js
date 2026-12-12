@@ -12,7 +12,7 @@ const pages = [
 const icons = {plus:'M12 5v14 M5 12h14', play:'M8 5l12 7-12 7z', arrow:'M4 12h15 M14 7l5 5-5 5', image:pages[2][2], download:pages[5][2]};
 const kinds = {character:'角色', scene:'场景', prop:'道具'};
 const states = {queued:['排队','warn'], running:['进行中','run'], done:['完成','good'], failed:['失败','fail'], cancelled:['已取消','']};
-const jobKinds = {draft:'剧本',image:'参考草图',video:'图生视频',export:'导出'};
+const jobKinds = {draft:'剧本',image:'参考草图',video:'图生视频',export:'导出',speech_preflight:'配音预检'};
 const $ = (selector, root = document) => root.querySelector(selector);
 const state = { page:'projects', projects:[], project:null, shot:null, result:null, jobs:[], status:{models:[],voices:{}}, busy:false, changed:false };
 const content = $('#content');
@@ -62,7 +62,7 @@ function chrome() {
   $('#breadcrumb').innerHTML=`<span>工作区</span><span class="slash">/</span><strong>${esc(state.project?.name || '所有项目')}</strong>`;
   $('#queue-top').textContent=allActive?`任务队列 · ${allActive}`:'任务队列';
   if(state.status.workflow===undefined) { $('#engine-status').textContent='工作台已就绪 · 检查引擎中';return; }
-  $('#engine-status').innerHTML=`<span class="status-dot ${state.status.comfy?'':'idle'}"></span>${state.status.comfy?'H3 已连接':state.status.workflow?'H3 按需启动':'H3 工作流未找到'}<span class="slash">·</span>${state.status.ollama?'Ollama 已连接':'Ollama 待连接'}`;
+  $('#engine-status').innerHTML=`<span class="status-dot ${state.status.comfy?'':'idle'}"></span>${state.status.comfy?'H3 已连接':state.status.workflow?'H3 按需启动':'H3 工作流未找到'}<span class="slash">·</span>${state.status.ollama?'Ollama 已连接':'Ollama 待连接'}${state.status.image_renderer==='native_configured'?'<span class="slash">·</span>独立图片已配置':''}`;
 }
 
 function projectList() {
@@ -166,11 +166,14 @@ function jobPerformance(job) {
   add('执行',p.run_seconds);
   add(({cold:'引擎冷启动',warm:'引擎复用',starting:'引擎启动等待'})[p.engine]||'引擎就绪',p.engine_ready_seconds);
   add('Comfy 等待',p.comfy_wait_seconds);
+  if(p.renderer==='native_image') parts.push('独立 2D 图片');
+  add('图片采样节点观察',p.node_observed_seconds?.['36']);
   add('采样节点观察',p.node_observed_seconds?.['13']);
   add('视频解码节点观察',p.node_observed_seconds?.['14']);
   add('音频解码节点观察',p.node_observed_seconds?.['21']);
   add('导出镜头准备',p.normalized_seconds);
   add('配音',p.tts_seconds);
+  if(Number.isInteger(p.speech_cache_hits)&&Number.isInteger(p.speech_cache_misses)) parts.push('复用配音 '+p.speech_cache_hits+'/'+(p.speech_cache_hits+p.speech_cache_misses));
   add('最终混合',p.export_mux_seconds);
   if(Number.isInteger(p.clip_cache_hits)&&Number.isInteger(p.clip_cache_misses)) {
     parts.push('复用镜头 '+p.clip_cache_hits+'/'+(p.clip_cache_hits+p.clip_cache_misses));

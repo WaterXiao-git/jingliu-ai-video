@@ -17,7 +17,7 @@ ICON_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 # Explicit distribution roots: never scoop up an installed runtime or user files.
 INCLUDE = ('deploy', 'deploy/vendor', 'deploy/acceptance_guard', 'studio/web', 'studio/demo', 'studio/autopilot', 'workflows', 'scripts')
 EXTENSIONS = {'.py', '.ps1', '.yaml', '.txt', '.json', '.js', '.css', '.html', '.png', '.zip', '.modelfile'}
-FILES = ('studio/studio.py', 'studio/engine.py', 'studio/performance.py', 'studio/media_cache.py', 'studio/local_speech.ps1', 'README.md', 'AGENTS.md',
+FILES = ('studio/studio.py', 'studio/engine.py', 'studio/performance.py', 'studio/media_cache.py', 'studio/image_backend.py', 'studio/local_speech.ps1', 'README.md', 'AGENTS.md',
          'docs/codex-local-install.md', '.agents/skills/ai-video-deployer/SKILL.md',
          '.agents/skills/ai-video-deployer/references/clients.md',
          'studio/autopilot/public-experience.json', 'docs/third-party/FETV.md',

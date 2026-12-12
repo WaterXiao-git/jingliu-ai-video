@@ -108,7 +108,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         from aiohttp.test_utils import TestClient, TestServer
         self.tmp=tempfile.TemporaryDirectory(); self.data=Path(self.tmp.name)
         self.calls=[]; self.contexts={}; self.audience_count=0; self.reject_first=False; self.always_reject=False
-        self.backend_calls=[]; self.dialogue=False; self.audio_rework=False; self.heard='你好信号'; self.pause_backend=False
+        self.backend_calls=[]; self.dialogue=False; self.audio_rework=False; self.use_match=False; self.reference_reuse=False; self.heard='你好信号'; self.pause_backend=False
         self.backend_started=asyncio.Event();self.backend_release=asyncio.Event()
         self.pause_model=False;self.model_started=asyncio.Event();self.model_release=asyncio.Event();self.invalid_learning=False;self.asr_calls=0
         async def completion(request):
@@ -127,6 +127,10 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
                     strengths=['色彩统一'],problems=['镜头运动较少'],lessons=['在同类动画中用固定颜色与轮廓维持角色识别。'])
             elif role in ('director-plan','director-reconcile'):
                 result=storyboard()
+                if self.use_match:
+                    result['shots'][1]['transition']='match'
+                if self.reference_reuse:
+                    for s in result['shots']:s['asset_ids']=[self.source['assets'][0]['id']]
                 if self.dialogue:
                     for s in result['shots']:s['dialogue']='旁白：你好信号'
             elif role in c.ROLES:
@@ -192,7 +196,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
     def route(self,run): return f"/api/projects/{run['project_id']}/autopilot/runs/{run['id']}"
 
     async def create(self, **options):
-        response=await self.post(f"/api/projects/{self.source['id']}/autopilot/runs",dict(idea='机器人收到信号',topic='科普',seconds=4,shot_count=2,audio=options.get('audio','silent'),quality='quick'))
+        response=await self.post(f"/api/projects/{self.source['id']}/autopilot/runs",dict(idea='机器人收到信号',topic='科普',seconds=4,shot_count=2,audio=options.get('audio','silent'),quality='quick',reuse_reference=options.get('reuse_reference',False)))
         self.assertEqual(response.status,200);return await response.json()
 
     async def test_no_generation_before_confirmation_and_frozen_contract(self):
@@ -350,10 +354,73 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(finished['reports'][0]['passed'])
 
     @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
+    async def test_opt_in_quick_preview_uses_existing_asset_without_h3_sketch(self):
+        self.reference_reuse=True
+        run=await self.wait(await self.create(reuse_reference=True),{'awaiting_confirmation'})
+        await self.post(self.route(run)+'/confirm',dict(version=run['brief_version'],brief=run['brief']))
+        finished=await self.wait(run,{'done'})
+        self.assertEqual([kind for kind,_ in self.backend_calls],['video','video'])
+        self.assertEqual(finished['usage']['generations'],2)
+        self.assertTrue(finished['reports'][0]['passed'])
+        self.assertEqual(self.audience_count,1)
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
+    async def test_quick_preview_visual_rework_generates_new_first_frame(self):
+        self.reference_reuse=True;self.reject_first=True
+        run=await self.wait(await self.create(reuse_reference=True),{'awaiting_confirmation'})
+        await self.post(self.route(run)+'/confirm',dict(version=run['brief_version'],brief=run['brief']))
+        finished=await self.wait(run,{'done'})
+        s1,s2=finished['shot_map']['S1'],finished['shot_map']['S2']
+        self.assertEqual(self.backend_calls,[('video',s1),('video',s2),('image',s1),('video',s1)])
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
+    async def test_native_scheduler_batches_cut_frames_before_videos(self):
+        async def native_fixture(comfy,*args):
+            return await comfy.video(*args)
+        with patch.dict(os.environ,{'JINGLIU_IMAGE_CHECKPOINT':'fixture.safetensors'}), patch('engine.ComfyEngine.sketch',native_fixture):
+            run=await self.wait(await self.create(),{'awaiting_confirmation'})
+            await self.post(self.route(run)+'/confirm',dict(version=run['brief_version'],brief=run['brief']))
+            finished=await self.wait(run,{'done'})
+        s1,s2=finished['shot_map']['S1'],finished['shot_map']['S2']
+        self.assertEqual(self.backend_calls,[('image',s1),('image',s2),('video',s1),('video',s2)])
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
+    async def test_native_scheduler_keeps_match_frame_dependency(self):
+        self.use_match=True
+        async def native_fixture(comfy,*args):
+            return await comfy.video(*args)
+        with patch.dict(os.environ,{'JINGLIU_IMAGE_CHECKPOINT':'fixture.safetensors'}), patch('engine.ComfyEngine.sketch',native_fixture):
+            run=await self.wait(await self.create(),{'awaiting_confirmation'})
+            await self.post(self.route(run)+'/confirm',dict(version=run['brief_version'],brief=run['brief']))
+            finished=await self.wait(run,{'done'})
+        s1,s2=finished['shot_map']['S1'],finished['shot_map']['S2']
+        self.assertEqual(self.backend_calls,[('image',s1),('video',s1),('video',s2)])
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
+    async def test_impossible_tts_stops_before_any_gpu_job(self):
+        import engine
+        self.dialogue=True
+        calls=[]
+        async def long_tone(words,voice,path):
+            calls.append(words)
+            await engine.command('ffmpeg','-v','error','-y','-f','lavfi','-i','sine=frequency=440:duration=8',
+                                 '-ar','16000','-c:a','pcm_s16le',path)
+        with patch('engine.synthesize',long_tone):
+            run=await self.wait(await self.create(audio='tts'),{'awaiting_confirmation'})
+            await self.post(self.route(run)+'/confirm',dict(version=run['brief_version'],brief=run['brief']))
+            stopped=await self.wait(run,{'needs_attention'})
+        self.assertIn('台词太长',stopped['message'])
+        self.assertFalse(self.backend_calls)
+        self.assertEqual(stopped['usage']['generations'],0)
+        self.assertEqual(len(calls),1)
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
     async def test_tts_only_rework_reuses_real_video_and_runs_review_again(self):
         import engine
         self.dialogue=True;self.audio_rework=True
+        synthesized=[]
         async def tone(words,voice,path):
+            synthesized.append(words)
             frequency=660 if '新的信号' in words else 440
             await engine.command('ffmpeg','-v','error','-y','-f','lavfi','-i',f'sine=frequency={frequency}:duration=0.6',
                                  '-ar','16000','-c:a','pcm_s16le',path)
@@ -376,7 +443,10 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         jobs=await (await self.client.get('/api/jobs')).json()
         exports=[job for job in jobs if job['kind']=='export']
         self.assertEqual(len(exports),2)
-        self.assertEqual(next(job for job in exports if job['id']==finished['delivery']['job_id'])['performance']['clip_cache_hits'],2)
+        final_job=next(job for job in exports if job['id']==finished['delivery']['job_id'])
+        self.assertEqual(final_job['performance']['clip_cache_hits'],2)
+        self.assertEqual(final_job['performance']['speech_cache_hits'],2)
+        self.assertEqual(synthesized,['你好信号','新的信号','你好信号'])
 
     @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
     async def test_actual_audio_and_timing_are_checked_even_when_visual_agents_approve(self):

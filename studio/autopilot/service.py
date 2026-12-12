@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 
 import engine
+import image_backend
 from . import contracts as c
 from .config import Config
 from .models import Agents, BudgetExceeded
@@ -117,13 +118,16 @@ class Production:
         quality = body.get('quality', 'normal')
         if quality not in ('quick', 'normal', 'detail'):
             raise ValueError('生成规格无效。')
+        reuse_reference = body.get('reuse_reference', False)
+        if type(reuse_reference) is not bool or reuse_reference and quality != 'quick':
+            raise ValueError('现有参考图直用仅限明确开启的快速试拍。')
         threshold = c.number(body.get('threshold', 80), 60, 100)
         voice = body.get('voice', 'local-zh-female')
         import engine
         if voice not in engine.VOICES:
             raise ValueError('声线无效。')
         return dict(seconds=target, shot_count=count, audio=audio, quality=quality,
-                    threshold=threshold, voice=voice, subtitles=body.get('subtitles', True) is True)
+                    threshold=threshold, voice=voice, subtitles=body.get('subtitles', True) is True, reuse_reference=reuse_reference)
 
     def create(self, source_id, body):
         source = self.studio.project(source_id)
@@ -396,6 +400,54 @@ class Production:
             raise RuntimeError(f"镜流任务失败：{job.get('message',job['state'])}")
         return job
 
+    def prepare_shot(self, run, spec, dirty, audio_only):
+        project = self.studio.project(run['project_id'])
+        shot = self.studio.find_shot(project, run['shot_map'][spec['id']])
+        if spec['id'] not in dirty and shot['clip']:
+            if spec['id'] in audio_only:
+                shot['dialogue'] = spec['dialogue']
+                self.studio.save(project)
+            return project, shot
+        shot.update(title=spec['title'], seconds=spec['seconds'], visual=spec['visual'], dialogue=spec['dialogue'],
+                    quality=run['options']['quality'], seed=int(hashlib.sha256((run['id']+spec['id']).encode()).hexdigest()[:8], 16),
+                    prompt='\n'.join([spec['prompt'], run['plan']['style_bible'], spec['camera'], spec['scene'], spec['continuity']]))
+        if run.get('applied_revision', {}).get(spec['id']) != run['revision']:
+            if shot['clip']:
+                shot['versions'].append(shot['clip'])
+            shot.update(first='', last='', clip='')
+            run.setdefault('applied_revision', {})[spec['id']] = run['revision']
+        self.studio.save(project)
+        self.store.save(run)
+        return project, shot
+
+    async def prepare_first_frame(self, run, agents, spec, project, shot, previous=None):
+        if shot['first']:
+            return
+        if spec['transition'] == 'match' and previous and previous['clip']:
+            shot['first'] = await media.last_frame(self.studio, project, previous)
+            self.studio.save(project)
+            self.store.event(run, 'continuity', 'camera', 'inherited_frame', {'shot': spec['id'], 'from': previous['id']})
+            return
+        ref_ids = {run['asset_map'].get(x, x) for x in spec['asset_ids']}
+        refs = [a for a in project['assets'] if a['id'] in ref_ids and a['image']]
+        # Explicit fast preview only: single existing reference, first revision;
+        # never use this path for a visual rework or a multi-reference cut.
+        if (run['options'].get('reuse_reference') and run['options']['quality'] == 'quick'
+                and run['revision'] == 0 and spec['transition'] == 'cut'
+                and len(ref_ids) == len(refs) == 1):
+            self.studio.media_file(project, refs[0]['image'], {'.png','.jpg','.jpeg','.webp'})
+            shot['first'] = refs[0]['image']
+            self.studio.save(project)
+            self.store.event(run, 'camera', 'jingliu', 'reused_reference',
+                             {'shot':spec['id'], 'asset_id':refs[0]['id'], 'mode':'quick_preview'})
+            return
+        prefix = f"r{run['revision']}-{spec['id']}"
+        frame_job = await self.job(run, agents, prefix + '-frame', 'image', shot_id=shot['id'],
+                       reference=refs[0]['image'] if refs else '', label=shot['title'] + ' · 首帧')
+        latest = self.studio.project(run['project_id'])
+        self.studio.find_shot(latest, shot['id'])['first'] = frame_job['file']
+        self.studio.save(latest)
+
     async def produce(self, run, agents):
         if not os.environ.get('JINGLIU_REGION'):
             raise ValueError('请先用部署工具完成地区及模型许可确认，再进行本地生成。')
@@ -420,6 +472,14 @@ class Production:
             self.studio.save(project)
             run['prepared'] = True
             self.store.save(run)
+        # Fail on impossible TTS duration *before* spending GPU generations.
+        # The same local audio bytes are used by the revision's later export.
+        speech_token = None
+        if run['options']['audio'] == 'tts' and any(s['dialogue'] for s in run['plan']['shots']):
+            speech_token = f"{run['id']}/revision-{run['revision']}"
+            await self.job(run, agents, f"r{run['revision']}-speech-preflight", 'speech_preflight',
+                           label='配音时长预检', speech_preflight=speech_token, voice=run['options']['voice'],
+                           speech_shots=[{'dialogue':s['dialogue'], 'seconds':s['seconds']} for s in run['plan']['shots']])
         # Stable character/scene references are generated once, then inherited by shots.
         for asset in project['assets']:
             if not asset['image'] and asset['prompt']:
@@ -431,42 +491,28 @@ class Production:
         project = self.studio.project(run['project_id'])
         dirty = set(run.get('dirty_shots', [s['id'] for s in run['plan']['shots']]))
         audio_only = set(run.get('audio_only_shots', []))
+        # Native still images use a different model family. Batch independent
+        # cut frames before H3 to avoid image/H3 model swaps per cut. Match
+        # frames depend on the predecessor's *actual* result and stay ordered.
+        # Preserve the old first-playable latency in the default H3-only mode.
+        if image_backend.configured_checkpoint():
+            for spec in run['plan']['shots']:
+                agents.check()
+                if spec['transition'] != 'cut':
+                    continue
+                project, shot = self.prepare_shot(run, spec, dirty, audio_only)
+                if not shot['clip'] and not shot['first']:
+                    await self.prepare_first_frame(run, agents, spec, project, shot)
         previous = None
         for spec in run['plan']['shots']:
             agents.check()
-            project = self.studio.project(run['project_id'])
-            shot = self.studio.find_shot(project, run['shot_map'][spec['id']])
+            project, shot = self.prepare_shot(run, spec, dirty, audio_only)
             if spec['id'] not in dirty and shot['clip']:
-                if spec['id'] in audio_only:
-                    # The visual inputs, duration and match chain are unchanged.
-                    # Do not clear first/last/clip or add redundant video versions.
-                    shot['dialogue'] = spec['dialogue']
-                    self.studio.save(project)
                 previous = shot
                 continue
             prefix = f"r{run['revision']}-{spec['id']}"
-            shot.update(title=spec['title'], seconds=spec['seconds'], visual=spec['visual'], dialogue=spec['dialogue'],
-                        quality=run['options']['quality'], seed=int(hashlib.sha256((run['id']+spec['id']).encode()).hexdigest()[:8], 16),
-                        prompt='\n'.join([spec['prompt'], run['plan']['style_bible'], spec['camera'], spec['scene'], spec['continuity']]))
-            if run.get('applied_revision', {}).get(spec['id']) != run['revision']:
-                if shot['clip']:
-                    shot['versions'].append(shot['clip'])
-                shot.update(first='', last='', clip='')
-                run.setdefault('applied_revision', {})[spec['id']] = run['revision']
-            self.studio.save(project)
-            self.store.save(run)
             if not shot['first']:
-                if spec['transition'] == 'match' and previous and previous['clip']:
-                    shot['first'] = await media.last_frame(self.studio, project, previous)
-                    self.studio.save(project)
-                    self.store.event(run, 'continuity', 'camera', 'inherited_frame', {'shot': spec['id'], 'from': previous['id']})
-                else:
-                    refs = [a for a in project['assets'] if a['id'] in {run['asset_map'].get(x, x) for x in spec['asset_ids']} and a['image']]
-                    frame_job = await self.job(run, agents, prefix + '-frame', 'image', shot_id=shot['id'],
-                                   reference=refs[0]['image'] if refs else '', label=shot['title'] + ' · 首帧')
-                    latest = self.studio.project(run['project_id'])
-                    self.studio.find_shot(latest, shot['id'])['first'] = frame_job['file']
-                    self.studio.save(latest)
+                await self.prepare_first_frame(run, agents, spec, project, shot, previous)
             project = self.studio.project(run['project_id'])
             shot = self.studio.find_shot(project, run['shot_map'][spec['id']])
             if not shot['clip']:
@@ -475,7 +521,7 @@ class Production:
                 self.studio.find_shot(latest, shot['id'])['clip'] = video_job['file']
                 self.studio.save(latest)
             previous = self.studio.find_shot(self.studio.project(run['project_id']), shot['id'])
-        job = await self.job(run, agents, f"r{run['revision']}-export", 'export', label=run['brief']['title'],
+        job = await self.job(run, agents, f"r{run['revision']}-export", 'export', label=run['brief']['title'], speech_preflight=speech_token,
                              options=dict(size='720', audio=run['options']['audio'], voice=run['options']['voice'], subtitles=run['options']['subtitles']))
         run['export'] = dict(file=job['file'], job_id=job['id'], revision=run['revision'])
         path = self.studio.folder(run['project_id']) / ('renders/' + job['id'] + '.srt')

@@ -70,6 +70,6 @@ class NodeTelemetry:
                 values[self.node] = round(values.get(self.node, 0.0) + max(0.0, now - self.started), 3)
             self.node = str(data['node']) if event_type == 'executing' and data.get('node') is not None else None
             self.started = now if self.node is not None else None
-        elif event_type == 'progress' and self.node == '13' and data.get('max'):
+        elif event_type == 'progress' and self.node in ('13', '36') and data.get('max'):
             # Progress is logical sampler progress, not the count of exact H3 forwards.
             self.result['sampler_progress'] = {'value': data.get('value'), 'max': data['max']}

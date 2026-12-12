@@ -453,7 +453,7 @@ namespace Jingliu {
                     if (target != null) rows["workspace_ready"] = Core.Ready(target);
                     var command = Core.PowerShell(root, "deploy/launch.ps1", Core.LaunchArgs("D:\\测试 目录\\", false, true));
                     rows["launch_arguments"] = command.Arguments;
-                    rows["required_files_present"] = File.Exists(Path.Combine(root, "studio", "studio.py")) && File.Exists(Path.Combine(root, "studio", "performance.py")) && File.Exists(Path.Combine(root, "studio", "media_cache.py")) && File.Exists(Path.Combine(root, "deploy", "vendor", "ComfyUI-783ab7282af1.zip")) && File.Exists(Path.Combine(root, "studio", "autopilot", "public-experience.json")) && File.Exists(Path.Combine(root, "docs", "third-party", "FETV.md"));
+                    rows["required_files_present"] = File.Exists(Path.Combine(root, "studio", "studio.py")) && File.Exists(Path.Combine(root, "studio", "performance.py")) && File.Exists(Path.Combine(root, "studio", "media_cache.py")) && File.Exists(Path.Combine(root, "studio", "image_backend.py")) && File.Exists(Path.Combine(root, "deploy", "vendor", "ComfyUI-783ab7282af1.zip")) && File.Exists(Path.Combine(root, "studio", "autopilot", "public-experience.json")) && File.Exists(Path.Combine(root, "docs", "third-party", "FETV.md"));
                     File.WriteAllText(report, Core.Json.Serialize(rows), new UTF8Encoding(false)); return 0;
                 }
                 if (cli) {
