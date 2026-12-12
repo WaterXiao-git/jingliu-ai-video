@@ -596,7 +596,7 @@ def api(studio):
             studio.save_job(job)
             studio.wake.set()
             return web.json_response(job)
-        fields = {key: copy.deepcopy(job[key]) for key in ('shot_id', 'asset_id', 'label', 'options', 'steps', 'reference', 'renderer', 'image_checkpoint', 'seed', 'speech_preflight', 'speech_shots', 'voice', 'omit_h3_audio') if key in job}
+        fields = {key: copy.deepcopy(job[key]) for key in ('shot_id', 'asset_id', 'label', 'options', 'steps', 'reference', 'renderer', 'image_checkpoint', 'seed', 'speech_preflight', 'speech_tokens', 'speech_shots', 'voice', 'omit_h3_audio') if key in job}
         return web.json_response(studio.enqueue(project, job['kind'], **fields))
 
     return routes

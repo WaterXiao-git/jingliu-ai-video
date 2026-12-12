@@ -14,7 +14,7 @@ import engine
 import image_backend
 from . import contracts as c
 from .config import Config
-from .models import Agents, BudgetExceeded
+from .models import Agents, BudgetExceeded, PreparedImages
 from .store import Store, write, identifier
 from . import media
 
@@ -485,11 +485,26 @@ class Production:
         # Fail on impossible TTS duration *before* spending GPU generations.
         # The same local audio bytes are used by the revision's later export.
         speech_token = None
+        speech_tokens = {}
         if run['options']['audio'] == 'tts' and any(s['dialogue'] for s in run['plan']['shots']):
             speech_token = f"{run['id']}/revision-{run['revision']}"
+            if run['options'].get('technical_first'):
+                # A scoped measured audio retake may reuse only other shots'
+                # previously checked takes. Persist the selection for resume.
+                if run.get('speech_token_revision') != run['revision']:
+                    previous_tokens = run.get('speech_tokens', {})
+                    retakes = set(run.get('audio_only_shots', [])) if run.get('scoped_audio_retake_revision') == run['revision'] else set()
+                    export_only = run.get('scoped_export_repair_revision') == run['revision']
+                    run['speech_tokens'] = {
+                        run['shot_map'][s['id']]: previous_tokens.get(run['shot_map'][s['id']], speech_token)
+                        if export_only or (retakes and s['id'] not in retakes) else speech_token
+                        for s in run['plan']['shots']}
+                    run['speech_token_revision'] = run['revision']
+                    self.store.save(run)
+                speech_tokens = run['speech_tokens']
             await self.job(run, agents, f"r{run['revision']}-speech-preflight", 'speech_preflight',
                            label='配音时长预检', speech_preflight=speech_token, voice=run['options']['voice'],
-                           speech_shots=[{'dialogue':s['dialogue'], 'seconds':s['seconds']} for s in run['plan']['shots']])
+                           speech_tokens=speech_tokens, speech_shots=[{'id':run['shot_map'][s['id']], 'dialogue':s['dialogue'], 'seconds':s['seconds']} for s in run['plan']['shots']])
         # Stable character/scene references are generated once, then inherited by shots.
         for asset in project['assets']:
             if not asset['image'] and asset['prompt']:
@@ -535,7 +550,7 @@ class Production:
                 self.studio.find_shot(latest, shot['id'])['clip'] = video_job['file']
                 self.studio.save(latest)
             previous = self.studio.find_shot(self.studio.project(run['project_id']), shot['id'])
-        job = await self.job(run, agents, f"r{run['revision']}-export", 'export', label=run['brief']['title'], speech_preflight=speech_token,
+        job = await self.job(run, agents, f"r{run['revision']}-export", 'export', label=run['brief']['title'], speech_preflight=speech_token, speech_tokens=speech_tokens,
                              options=dict(size='720', audio=run['options']['audio'], voice=run['options']['voice'], subtitles=run['options']['subtitles']))
         run['export'] = dict(file=job['file'], job_id=job['id'], revision=run['revision'])
         path = self.studio.folder(run['project_id']) / ('renders/' + job['id'] + '.srt')
@@ -573,6 +588,9 @@ class Production:
             return False, self.technical_feedback(metrics)
         context = dict(self.context(run), plan=run['plan'], metrics=metrics,
                        genre_rubric=c.GENRES[run['brief']['genre']], evidence_scope=metrics['sampling'])
+        # Read/encode each actual sheet once, not for each of seven evaluators
+        # and every format retry. Each recipient still gets its own request.
+        sheets = await asyncio.to_thread(PreparedImages.from_paths, sheets)
         # Each engineering group has its own evaluator with the same actual media.
         async def group(role):
             result = await agents.call(role + '-media-supervisor',
@@ -620,6 +638,16 @@ class Production:
         current = copy.deepcopy(original)
         feedback = run['feedback']
         if run['options'].get('technical_first') and feedback and all(
+                i.get('export_repair') is True for i in feedback):
+            # A measured assembly/sidecar inconsistency is not a reason to
+            # regenerate GPU media or rewrite frozen content.
+            run['revision'] += 1
+            run.update(dirty_shots=[], audio_only_shots=[], scoped_export_repair_revision=run['revision'])
+            self.store.event(run,'sound','director','export_repair',{'preserve_plan':True})
+            write(self.store.folder(run['project_id'], run['id']) / f"revision-{run['revision']}" / 'plan.json', current)
+            self.store.save(run)
+            return
+        if run['options'].get('technical_first') and feedback and all(
                 i.get('audio_retake') is True and i.get('shot_ids') for i in feedback
         ) and run['options']['audio'] == 'tts':
             ids = {sid for issue in feedback for sid in issue['shot_ids']}
@@ -630,7 +658,7 @@ class Production:
                     by_id[sid]['dialogue'] and all(speaker in ('旁白','解说','画外音')
                         for speaker, _ in engine.dialogue_lines(by_id[sid]['dialogue'])) for sid in ids):
                 run['revision'] += 1
-                run.update(dirty_shots=[], audio_only_shots=sorted(ids))
+                run.update(dirty_shots=[], audio_only_shots=sorted(ids), scoped_audio_retake_revision=run['revision'])
                 self.store.event(run,'sound','director','audio_retake',{'shot_ids':sorted(ids),'preserve_dialogue':True})
                 write(self.store.folder(run['project_id'], run['id']) / f"revision-{run['revision']}" / 'plan.json', current)
                 self.store.save(run)

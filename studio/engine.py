@@ -497,11 +497,11 @@ async def preflight_voice(folder, words, voice):
 
 
 async def preflight_speech(project_dir, project, job, update):
-    folder = speech_folder(project_dir, job['speech_preflight'])
     voices = voice_map(project, job['voice'])
     perf = job.setdefault('performance', {})
     perf.update(speech_cache_hits=0, speech_cache_misses=0)
     for i, shot in enumerate(job['speech_shots']):
+        folder = speech_folder(project_dir, job.get('speech_tokens', {}).get(shot.get('id'), job['speech_preflight']))
         lines = dialogue_lines(shot['dialogue'])
         if not lines:
             continue
@@ -530,7 +530,6 @@ async def encode(project_dir, project, job, update):
     except (RuntimeError, OSError):
         ffmpeg_version = ''
     voices = voice_map(project, options['voice'])
-    prepared = speech_folder(project_dir, job['speech_preflight']) if job.get('speech_preflight') else None
     perf.update(speech_cache_hits=0, speech_cache_misses=0)
     clips, captions, audio = [], [], []
     timing_manifest = {'captions': [], 'speech': [], 'shots': []}
@@ -562,6 +561,7 @@ async def encode(project_dir, project, job, update):
         clips.append(part)
         lines = dialogue_lines(shot['dialogue'])
         timings = []
+        prepared = speech_folder(project_dir, job.get('speech_tokens', {}).get(shot['id'], job['speech_preflight'])) if job.get('speech_preflight') else None
         if mode == 'tts' and lines:
             speech = []
             for line_index, (speaker, words) in enumerate(lines):
