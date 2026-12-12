@@ -9,6 +9,8 @@ import shutil
 import time
 import uuid
 from pathlib import Path
+
+import engine
 from . import contracts as c
 from .config import Config
 from .models import Agents, BudgetExceeded
@@ -381,7 +383,7 @@ class Production:
                     raise BudgetExceeded('已达到本次本地生成次数上限。')
                 run['usage']['generations'] += 1
                 self.store.save(run)
-            job.update(state='queued', progress=0, message='自动创作继续检查此任务')
+            job.update(state='queued', progress=0, queued_at=time.time(), message='自动创作继续检查此任务')
             self.studio.save_job(job)
             self.studio.wake.set()
         while job['state'] in ('queued', 'running'):
@@ -428,12 +430,18 @@ class Production:
                 self.studio.save(latest)
         project = self.studio.project(run['project_id'])
         dirty = set(run.get('dirty_shots', [s['id'] for s in run['plan']['shots']]))
+        audio_only = set(run.get('audio_only_shots', []))
         previous = None
         for spec in run['plan']['shots']:
             agents.check()
             project = self.studio.project(run['project_id'])
             shot = self.studio.find_shot(project, run['shot_map'][spec['id']])
             if spec['id'] not in dirty and shot['clip']:
+                if spec['id'] in audio_only:
+                    # The visual inputs, duration and match chain are unchanged.
+                    # Do not clear first/last/clip or add redundant video versions.
+                    shot['dialogue'] = spec['dialogue']
+                    self.studio.save(project)
                 previous = shot
                 continue
             prefix = f"r{run['revision']}-{spec['id']}"
@@ -522,28 +530,59 @@ class Production:
     async def rework(self, run, agents):
         run.update(state='reworking', message='根据审阅反馈重新分派；复用未受影响镜头')
         self.store.save(run)
-        current = copy.deepcopy(run['plan'])
-        dirty = set()
+        original = run['plan']
+        current = copy.deepcopy(original)
+        dirty, audio_requested = set(), set()
+        all_ids = {shot['id'] for shot in current['shots']}
         for role in c.ROLES:
             feedback = [i for i in run['feedback'] if i['owner'] == role]
             if not feedback:
                 continue
             self.store.event(run, 'director', role, 'rework', feedback)
             proposal = await self.specialist(run, agents, role, current, feedback)
-            for old, new in zip(current['shots'], proposal['plan']['shots']):
-                if old != new:
-                    dirty.add(new['id'])
-            current = c.plan(proposal['plan'], run)
+            scoped_audio = set()
             for issue in feedback:
-                dirty.update(issue['shot_ids'] or [s['id'] for s in current['shots']])
+                ids = set(issue['shot_ids']) or all_ids
+                if (role == 'sound' and issue.get('repair_scope') == 'audio_only'
+                        and issue['shot_ids'] and run['options']['audio'] == 'tts'):
+                    scoped_audio.update(ids)
+                else:
+                    dirty.update(ids)
+            audio_requested.update(scoped_audio)
+            updated = c.plan(proposal['plan'], run)
+            for old, new in zip(current['shots'], updated['shots']):
+                changed = {key for key in old if old[key] != new[key]}
+                if changed and not (new['id'] in scoped_audio and changed <= {'dialogue', 'sound'}):
+                    dirty.add(new['id'])
+            current = updated
+        # Only off-screen narration qualifies: never assume a character's
+        # changed spoken words are compatible with an existing mouth movement.
+        def narration(shot):
+            return all(speaker in ('旁白', '解说', '画外音') for speaker, _ in engine.dialogue_lines(shot['dialogue']))
+        needs_lips = any(token in row['text'].casefold() for row in run['brief']['requirements']
+                         for token in ('口型', '唇形', '唇同步', 'lip sync', 'lip-sync', 'lipsync'))
+        audio_only = set()
+        for old, new in zip(original['shots'], current['shots']):
+            sid = new['id']
+            if sid not in audio_requested:
+                continue
+            changed = {key for key in old if old[key] != new[key]}
+            if (sid not in dirty and not needs_lips and narration(old) and narration(new)
+                    and 'dialogue' in changed and changed <= {'dialogue', 'sound'}):
+                audio_only.add(sid)
+            else:
+                dirty.add(sid)
         # A changed predecessor invalidates every subsequent match-cut chain.
+        # Audio-only changes leave last-frame dependencies intact.
         for i, shot in enumerate(current['shots']):
             if i and shot['transition'] == 'match' and current['shots'][i-1]['id'] in dirty:
                 dirty.add(shot['id'])
-        if not dirty:
+        audio_only -= dirty
+        if not dirty and not audio_only:
             raise ValueError('返工未产生可执行修改，停止避免无意义重复生成。')
         run['revision'] += 1
-        run.update(plan=current, plan_hash=fingerprint(current), dirty_shots=sorted(dirty))
+        run.update(plan=current, plan_hash=fingerprint(current), dirty_shots=sorted(dirty),
+                   audio_only_shots=sorted(audio_only))
         write(self.store.folder(run['project_id'], run['id']) / f"revision-{run['revision']}" / 'plan.json', current)
         self.store.save(run)
 

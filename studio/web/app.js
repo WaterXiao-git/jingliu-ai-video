@@ -157,9 +157,30 @@ function shotsPage() {
     </div></div><div class="form-end">${button('移除镜头','remove-shot','danger small')}<div class="actions"><span id="save-indicator" class="muted">已保存</span><button class="button quiet" type="submit">保存修改</button>${button(shot.clip?'重新生成镜头':'生成这个镜头','generate-shot','primary','','play')}</div></div></fieldset></form></section></div>`;
 }
 
+function jobPerformance(job) {
+  const p=job.performance;
+  if(!p) return '';
+  const parts=[];
+  const add=(label,value)=>{ if(typeof value==='number' && Number.isFinite(value)) parts.push(label+' '+sec(value)); };
+  add('排队',p.queue_seconds);
+  add('执行',p.run_seconds);
+  add(({cold:'引擎冷启动',warm:'引擎复用',starting:'引擎启动等待'})[p.engine]||'引擎就绪',p.engine_ready_seconds);
+  add('Comfy 等待',p.comfy_wait_seconds);
+  add('采样节点观察',p.node_observed_seconds?.['13']);
+  add('视频解码节点观察',p.node_observed_seconds?.['14']);
+  add('音频解码节点观察',p.node_observed_seconds?.['21']);
+  add('导出镜头准备',p.normalized_seconds);
+  add('配音',p.tts_seconds);
+  add('最终混合',p.export_mux_seconds);
+  if(Number.isInteger(p.clip_cache_hits)&&Number.isInteger(p.clip_cache_misses)) {
+    parts.push('复用镜头 '+p.clip_cache_hits+'/'+(p.clip_cache_hits+p.clip_cache_misses));
+  }
+  return parts.length?'<small class="job-when">'+esc(parts.join(' · '))+'</small>':'';
+}
+
 function jobsPage() {
   const sorted=state.jobs;
-  const table=sorted.map(job=>`<tr><td><strong>${esc(job.label)}</strong><small class="job-when">${esc(job.project_name)} · ${date(job.created)}</small></td><td>${badge(jobKinds[job.kind]||job.kind)}</td><td>${badge(...states[job.state])}<div class="progress ${job.state}"><i style="width:${Number(job.progress)||0}%"></i></div><small>${Number(job.progress)||0}%</small></td><td class="job-message">${esc(job.message)}</td><td><div class="job-controls">${job.state==='failed'?button('重试','retry','small',`data-id="${job.id}"`):''}${job.state==='queued'?button('取消','cancel-job','quiet small',`data-id="${job.id}"`):''}${job.file&&job.state==='done'?`<a href="${media(job.file,job.project_id)}" target="_blank" rel="noopener" class="button quiet small">打开结果</a>`:''}${job.kind==='draft'&&job.state==='done'?button('查看草案','view-draft','quiet small',`data-id="${job.project_id}"`):''}</div></td></tr>`).join('');
+  const table=sorted.map(job=>`<tr><td><strong>${esc(job.label)}</strong><small class="job-when">${esc(job.project_name)} · ${date(job.created)}</small></td><td>${badge(jobKinds[job.kind]||job.kind)}</td><td>${badge(...states[job.state])}<div class="progress ${job.state}"><i style="width:${Number(job.progress)||0}%"></i></div><small>${Number(job.progress)||0}%</small></td><td class="job-message">${esc(job.message)}${jobPerformance(job)}</td><td><div class="job-controls">${job.state==='failed'?button('重试','retry','small',`data-id="${job.id}"`):''}${job.state==='queued'?button('取消','cancel-job','quiet small',`data-id="${job.id}"`):''}${job.file&&job.state==='done'?`<a href="${media(job.file,job.project_id)}" target="_blank" rel="noopener" class="button quiet small">打开结果</a>`:''}${job.kind==='draft'&&job.state==='done'?button('查看草案','view-draft','quiet small',`data-id="${job.project_id}"`):''}</div></td></tr>`).join('');
   return title('04 / GENERATION','生成队列','后台按顺序处理剧本、参考草图、视频和导出任务。关闭页面后，工作台仍可继续运行。')+
     (activeJobs().length?`<section class="panel wait-invite"><div><strong>模型在忙，你可以歇一会儿</strong><p class="muted">首次加载可能较久。任务会在后台继续，完成后会在等待室提示。</p></div><button class="button quiet" data-wait-open>进入星光等待室 ↗</button></section>`:'')+
     (table?`<section class="panel table-wrap"><table><thead><tr><th>任务</th><th>类型</th><th>进度</th><th>运行详情</th><th>操作</th></tr></thead><tbody>${table}</tbody></table></section>`:empty('队列为空','提交一个剧本、图生视频或成片导出任务后，这里会显示进度。'));

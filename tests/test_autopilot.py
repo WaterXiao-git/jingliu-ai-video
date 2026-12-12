@@ -108,7 +108,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         from aiohttp.test_utils import TestClient, TestServer
         self.tmp=tempfile.TemporaryDirectory(); self.data=Path(self.tmp.name)
         self.calls=[]; self.contexts={}; self.audience_count=0; self.reject_first=False; self.always_reject=False
-        self.backend_calls=[]; self.dialogue=False; self.heard='你好信号'; self.pause_backend=False
+        self.backend_calls=[]; self.dialogue=False; self.audio_rework=False; self.heard='你好信号'; self.pause_backend=False
         self.backend_started=asyncio.Event();self.backend_release=asyncio.Event()
         self.pause_model=False;self.model_started=asyncio.Event();self.model_release=asyncio.Event();self.invalid_learning=False;self.asr_calls=0
         async def completion(request):
@@ -132,13 +132,17 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
             elif role in c.ROLES:
                 result={'patches':[],'messages':['保持机器人造型并衔接视线。']}
                 if context.get('feedback'):
-                    result['patches']=[dict(id='S1',prompt=context['plan']['shots'][0]['prompt']+' Warm light, clearly visible robot.')]
+                    result['patches']=[dict(id='S1',dialogue='旁白：新的信号')] if (role=='sound' and self.audio_rework) else [
+                        dict(id='S1',prompt=context['plan']['shots'][0]['prompt']+' Warm light, clearly visible robot.')]
             elif role.endswith('supervisor'): result={'passed':True,'issues':[]}
             else:
                 result=dict(scores={k:92 for k in c.DIMENSIONS},requirements=[dict(id=r['id'],met=True,evidence='S1/S2 真实抽帧可见机器人及信号') for r in BRIEF['requirements']],issues=[],summary='画面和节奏符合需求。')
                 if role=='audience':
                     self.audience_count+=1
-                    if self.always_reject or self.reject_first and self.audience_count==1:
+                    if self.audio_rework and self.audience_count==1:
+                        result['scores']['audio_visual']=45
+                        result['issues']=[dict(owner='sound',shot_ids=['S1'],message='S1 独立配音台词需要调整，不涉及画面或口型。',repair_scope='audio_only')]
+                    elif self.always_reject or self.reject_first and self.audience_count==1:
                         result['scores']['aesthetics']=45
                         result['issues']=[dict(owner='camera',shot_ids=['S1'],message='S1 构图不够清楚，请加强信号可见性。')]
             return web.json_response({'choices':[{'finish_reason':'stop','message':{'content':json.dumps(result,ensure_ascii=False)}}],
@@ -147,7 +151,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         async def asr(request):
             reader=await request.multipart(); field=await reader.next(); audio=await field.read()
             self.assertTrue(audio.startswith(b'RIFF'));self.asr_calls+=1
-            return web.json_response({'text':self.heard})
+            return web.json_response({'text':'新的信号' if self.audio_rework and self.asr_calls==3 else self.heard})
         mock=web.Application();mock.router.add_post('/chat/completions',completion);mock.router.add_get('/models',models);mock.router.add_post('/asr',asr)
         self.provider=TestServer(mock);await self.provider.start_server()
         async def fake_video(comfy,folder,project,shot,job,update):
@@ -344,6 +348,35 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(finished['review_exhausted'])
         self.assertIn('export',finished);self.assertNotIn('delivery',finished)
         self.assertFalse(finished['reports'][0]['passed'])
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
+    async def test_tts_only_rework_reuses_real_video_and_runs_review_again(self):
+        import engine
+        self.dialogue=True;self.audio_rework=True
+        async def tone(words,voice,path):
+            frequency=660 if '新的信号' in words else 440
+            await engine.command('ffmpeg','-v','error','-y','-f','lavfi','-i',f'sine=frequency={frequency}:duration=0.6',
+                                 '-ar','16000','-c:a','pcm_s16le',path)
+        with patch('engine.synthesize',tone):
+            run=await self.wait(await self.create(audio='tts'),{'awaiting_confirmation'})
+            await self.post(self.route(run)+'/confirm',dict(version=run['brief_version'],brief=run['brief']))
+            finished=await self.wait(run,{'done'})
+        self.assertEqual(finished['revision'],1)
+        self.assertEqual(finished['audio_only_shots'],['S1'])
+        self.assertEqual(finished['dirty_shots'],[])
+        self.assertEqual(sum(kind=='video' for kind,_ in self.backend_calls),2)
+        self.assertEqual(sum(kind=='image' for kind,_ in self.backend_calls),2)
+        self.assertEqual(self.audience_count,2)
+        self.assertFalse(finished['reports'][0]['passed'])
+        self.assertTrue(finished['reports'][1]['passed'])
+        technical=finished['reports'][1]['technical']
+        self.assertEqual(technical['shots'][0]['speech']['expected'],'新的信号')
+        self.assertEqual(technical['shots'][0]['speech']['heard'],'新的信号')
+        self.assertEqual(technical['shots'][1]['speech']['expected'],'你好信号')
+        jobs=await (await self.client.get('/api/jobs')).json()
+        exports=[job for job in jobs if job['kind']=='export']
+        self.assertEqual(len(exports),2)
+        self.assertEqual(next(job for job in exports if job['id']==finished['delivery']['job_id'])['performance']['clip_cache_hits'],2)
 
     @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
     async def test_actual_audio_and_timing_are_checked_even_when_visual_agents_approve(self):

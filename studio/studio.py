@@ -18,6 +18,7 @@ from aiohttp import ClientSession, web
 from PIL import Image
 
 import engine
+import performance
 
 HERE = Path(__file__).resolve().parent
 STATIC = HERE / 'web'
@@ -146,21 +147,48 @@ class Studio:
         self.wake.set()
         return job
 
+    def has_queued_job(self):
+        return any(item['state'] == 'queued' for item in self.jobs.values())
+
+    async def wait_for_job(self):
+        # Autopilot enqueues the next dependent shot only after observing the
+        # previous result. A short empty queue is not the end of a production.
+        self.wake.clear()
+        if self.has_queued_job():
+            return
+        hold = performance.idle_seconds()
+        deadline = time.monotonic() + hold
+        while self.comfy.alive() and not self.has_queued_job():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or performance.severe_ram_pressure():
+                break
+            try:
+                await asyncio.wait_for(self.wake.wait(), min(remaining, 5))
+                return
+            except TimeoutError:
+                pass
+        if not self.has_queued_job():
+            await self.comfy.release()
+        if not self.has_queued_job():
+            await self.wake.wait()
+
     async def worker(self):
         while True:
             job = next((item for item in self.jobs.values() if item['state'] == 'queued'), None)
             if job is None:
-                await self.comfy.release()
-                self.wake.clear()
-                if not any(item['state'] == 'queued' for item in self.jobs.values()):
-                    await self.wake.wait()
+                await self.wait_for_job()
                 continue
 
             def update(progress, message):
                 job.update(progress=max(job['progress'], round(progress)), message=message)
                 self.save_job(job)
 
-            job.update(state='running', started=time.time())
+            started = time.time()
+            perf_start = time.monotonic()
+            if job.get('performance'):
+                job['performance_history'] = (job.get('performance_history', []) + [job['performance']])[-5:]
+            job.update(state='running', started=started,
+                       performance={'queue_seconds': round(max(0, started - job.get('queued_at', job['created'])), 3)})
             update(1, '正在准备')
             try:
                 project = self.project(job['project_id'])
@@ -216,13 +244,16 @@ class Studio:
                     job['file'] = path
                 self.save(project)
                 job['state'] = 'done'
+                job['performance']['run_seconds'] = performance.elapsed(perf_start)
                 update(100, '已完成')
             except asyncio.CancelledError:
                 job['state'] = 'failed'
+                job['performance']['run_seconds'] = performance.elapsed(perf_start)
                 update(job['progress'], '工作台已关闭，可以重新启动后重试。')
                 raise
             except Exception as error:
                 job['state'] = 'failed'
+                job['performance']['run_seconds'] = performance.elapsed(perf_start)
                 update(job['progress'], getattr(error, 'text', str(error))[:2500] or type(error).__name__)
 
     @staticmethod
@@ -548,11 +579,11 @@ def api(studio):
             shot = studio.find_shot(project, job['shot_id'])
             require(shot['first'], '请重新设置首帧。')
         if job.get('prompt_id'):
-            job.update(state='queued', progress=0, message='等待重新检查原任务')
+            job.update(state='queued', progress=0, queued_at=time.time(), message='等待重新检查原任务')
             studio.save_job(job)
             studio.wake.set()
             return web.json_response(job)
-        fields = {key: copy.deepcopy(job[key]) for key in ('shot_id', 'asset_id', 'label', 'options') if key in job}
+        fields = {key: copy.deepcopy(job[key]) for key in ('shot_id', 'asset_id', 'label', 'options', 'steps', 'reference') if key in job}
         return web.json_response(studio.enqueue(project, job['kind'], **fields))
 
     return routes

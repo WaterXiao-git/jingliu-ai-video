@@ -16,6 +16,9 @@ from pathlib import Path
 import aiohttp
 import edge_tts
 
+import performance
+from media_cache import NormalizedClipCache
+
 ROOT = Path(__file__).resolve().parent.parent
 COMFY = Path(os.environ.get('JINGLIU_COMFY', ROOT / 'ComfyUI')).resolve()
 COMFY_PORT = int(os.environ.get('JINGLIU_COMFY_PORT', '8193'))
@@ -124,15 +127,19 @@ class ComfyEngine:
         self.output_dir = data / 'comfy' / 'output'
         self.user_dir = data / 'comfy' / 'user'
 
+    def alive(self):
+        return self.process is not None and self.process.poll() is None
+
     async def ensure(self, update):
         live = await service_info(self.session, COMFY_URL + '/system_stats')
         if live is not None:
-            if self.process is not None and self.process.poll() is None:
-                return
+            if self.alive():
+                return 'warm'
             raise RuntimeError(f'端口 {COMFY_PORT} 已被另一个 ComfyUI 占用，请关闭它后重试。')
         if not WORKFLOW.is_file() or not (COMFY / 'main.py').is_file():
             raise RuntimeError('找不到本地 ComfyUI 或 H3 工作流。')
-        if self.process is None or self.process.poll() is not None:
+        started_here = not self.alive()
+        if started_here:
             temp = self.data / 'tmp'
             temp.mkdir(exist_ok=True)
             for directory in (self.input_dir, self.output_dir, self.user_dir):
@@ -151,13 +158,14 @@ class ComfyEngine:
         for attempt in range(60):
             update(2, f'正在启动 ComfyUI · {attempt * 2} 秒')
             if await service_info(self.session, COMFY_URL + '/system_stats') is not None:
-                return
+                return 'cold' if started_here else 'starting'
             if self.process.poll() is not None:
                 raise RuntimeError('ComfyUI 启动失败。请查看工作台数据目录中的 comfy.log。')
             await asyncio.sleep(2)
         raise RuntimeError('ComfyUI 启动超时。请查看工作台数据目录中的 comfy.log。')
 
-    async def watch(self, socket, prompt_id, update):
+    async def watch(self, socket, prompt_id, update, perf=None):
+        telemetry = performance.NodeTelemetry(perf) if perf is not None else None
         async for message in socket:
             if message.type != aiohttp.WSMsgType.TEXT:
                 continue
@@ -165,6 +173,8 @@ class ComfyEngine:
             data = event.get('data', {})
             if data.get('prompt_id') != prompt_id:
                 continue
+            if telemetry is not None:
+                telemetry.on_event(event.get('type'), data)
             if event.get('type') == 'progress' and data.get('max'):
                 fraction = data['value'] / data['max']
                 update(12 + min(fraction, 1) * 75, f"模型采样 {data['value']}/{data['max']}")
@@ -172,7 +182,13 @@ class ComfyEngine:
                 update(90, '正在解码和写出镜头')
 
     async def video(self, project_dir, project, shot, job, update):
-        await self.ensure(update)
+        perf = job.setdefault('performance', {})
+        stage = time.monotonic()
+        try:
+            perf['engine'] = await self.ensure(update)
+        finally:
+            perf['engine_ready_seconds'] = performance.elapsed(stage)
+        stage = time.monotonic()
         client = job.get('client_id') or uuid.uuid4().hex
         prompt_id = job.get('prompt_id')
         if not prompt_id:
@@ -182,6 +198,8 @@ class ComfyEngine:
             if not portrait:
                 width, height = height, width
             frames = max(22, 5 + 17 * math.ceil((math.ceil(shot['seconds'] * FPS) - 5) / 17))
+            perf['generation'] = {'width': width, 'height': height, 'frames': frames,
+                                  'steps': job.get('steps', 20), 'fps': FPS}
             queue_run.WORKFLOW = str(WORKFLOW)
             queue_run.SERVER = COMFY_URL
             update(7, '准备参考图与 H3 工作流')
@@ -206,16 +224,20 @@ class ComfyEngine:
                     graph['8']['inputs'].pop(key, None)
                 graph.pop('17', None)
                 graph.pop('18', None)
+        perf['prepare_seconds'] = performance.elapsed(stage)
+        perf['resumed_prompt'] = bool(prompt_id)
         async with self.session.ws_connect(COMFY_URL.replace('http:', 'ws:') + '/ws?clientId=' + client) as socket:
+            stage = time.monotonic()
             if not prompt_id:
                 response = await request_json(self.session, COMFY_URL + '/prompt', {'prompt': graph, 'client_id': client}, 60)
                 prompt_id = response['prompt_id']
                 job['prompt_id'] = prompt_id
                 job['client_id'] = client
+            perf['submit_seconds'] = performance.elapsed(stage)
             update(10, '已送入 ComfyUI 队列')
-            watcher = asyncio.create_task(self.watch(socket, prompt_id, update))
+            watcher = asyncio.create_task(self.watch(socket, prompt_id, update, perf))
+            start = time.monotonic()
             try:
-                start = time.monotonic()
                 while time.monotonic() - start < 10800:
                     history = await request_json(self.session, f'{COMFY_URL}/history/{prompt_id}', timeout=30)
                     entry = history.get(prompt_id)
@@ -227,6 +249,8 @@ class ComfyEngine:
                             job.pop('prompt_id', None)
                             raise RuntimeError('H3 生成失败 · ' + (' / '.join(errors) or '请查看 ComfyUI 日志'))
                         if status.get('completed'):
+                            perf['comfy_wait_seconds'] = performance.elapsed(start)
+                            output_start = time.monotonic()
                             source = self.video_output(entry)
                             if job['kind'] == 'image':
                                 update(95, '从短片中提取参考图')
@@ -236,10 +260,12 @@ class ComfyEngine:
                             else:
                                 relative = f"renders/{job['id']}.mp4"
                                 shutil.copyfile(source, project_dir / relative)
+                            perf['output_seconds'] = performance.elapsed(output_start)
                             return relative
                     await asyncio.sleep(4)
                 raise RuntimeError('生成等待超过 3 小时。重试会继续检查同一个 ComfyUI 任务。')
             finally:
+                perf.setdefault('comfy_wait_seconds', performance.elapsed(start))
                 watcher.cancel()
                 await asyncio.gather(watcher, return_exceptions=True)
 
@@ -298,6 +324,14 @@ async def encode(project_dir, project, job, update):
         width, height = height, width
     scratch = project_dir / 'renders' / job['id']
     scratch.mkdir(exist_ok=True)
+    perf = job.setdefault('performance', {})
+    perf.update(clip_cache_hits=0, clip_cache_misses=0, normalized_seconds=0.0,
+                tts_seconds=0.0)
+    clip_cache = NormalizedClipCache(project_dir)
+    try:
+        ffmpeg_version = (await command('ffmpeg', '-version')).decode('utf-8', 'replace')
+    except (RuntimeError, OSError):
+        ffmpeg_version = ''
     voices = {asset['name']: asset.get('voice') or options['voice'] for asset in project['assets'] if asset['kind'] == 'character'}
     clips, captions, audio = [], [], []
     timing_manifest = {'captions': [], 'speech': [], 'shots': []}
@@ -314,9 +348,18 @@ async def encode(project_dir, project, job, update):
         input_args = [] if clip else ['-loop', '1', '-framerate', str(FPS)]
         scale = (f'scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},'
                  f'fps={FPS},setsar=1,format=yuv420p,tpad=stop_mode=clone:stop_duration={seconds:.6f}')
-        await command('ffmpeg', '-v', 'error', '-y', '-filter_threads', '2', *input_args, '-i', source,
-                      '-vf', scale, '-an', '-frames:v', frames, '-threads', '2',
-                      '-c:v', 'libx264', '-preset', 'fast', '-crf', '19', part)
+        started = time.monotonic()
+        cache_key = await asyncio.to_thread(clip_cache.key, source, ffmpeg_version=ffmpeg_version,
+                                            width=width, height=height, frames=frames, fps=FPS, still=not clip)
+        if await asyncio.to_thread(clip_cache.restore, cache_key, part):
+            perf['clip_cache_hits'] += 1
+        else:
+            perf['clip_cache_misses'] += 1
+            await command('ffmpeg', '-v', 'error', '-y', '-filter_threads', '2', *input_args, '-i', source,
+                          '-vf', scale, '-an', '-frames:v', frames, '-threads', '2',
+                          '-c:v', 'libx264', '-preset', 'fast', '-crf', '19', part)
+            await asyncio.to_thread(clip_cache.store, cache_key, part)
+        perf['normalized_seconds'] = round(perf['normalized_seconds'] + performance.elapsed(started), 3)
         clips.append(part)
         lines = dialogue_lines(shot['dialogue'])
         timings = []
@@ -326,8 +369,10 @@ async def encode(project_dir, project, job, update):
                 voice = voices.get(speaker, options['voice'])
                 extension = 'wav' if voice.startswith('local-zh-') else 'mp3'
                 path = scratch / f'voice{index:03d}_{line_index:02d}.{extension}'
+                tts_start = time.monotonic()
                 await synthesize(words, voice, path)
                 length = float((await probe(path))['format']['duration'])
+                perf['tts_seconds'] = round(perf['tts_seconds'] + performance.elapsed(tts_start), 3)
                 speech.append((path, length))
             gap = min(0.1, seconds / (len(lines) * 4))
             window = seconds - gap * (len(lines) + 1)
@@ -383,7 +428,9 @@ async def encode(project_dir, project, job, update):
         args += ['-c:v', 'copy']
     update(78, '正在写入字幕和导出 MP4')
     temporary = scratch / 'export.mp4'
+    mux_start = time.monotonic()
     await command(*args, '-t', f'{offset:.6f}', '-movflags', '+faststart', temporary, cwd=scratch)
+    perf['export_mux_seconds'] = performance.elapsed(mux_start)
     info = await probe(temporary)
     duration = float(info['format']['duration'])
     if abs(duration - offset) > 0.15:
