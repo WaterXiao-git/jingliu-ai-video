@@ -121,13 +121,17 @@ class Production:
         reuse_reference = body.get('reuse_reference', False)
         if type(reuse_reference) is not bool or reuse_reference and quality != 'quick':
             raise ValueError('现有参考图直用仅限明确开启的快速试拍。')
+        hybrid_render = body.get('hybrid_render', False)
+        omit_h3_audio = body.get('omit_h3_audio', False)
+        if type(hybrid_render) is not bool or type(omit_h3_audio) is not bool:
+            raise ValueError('渲染优化选项须为布尔值。')
         threshold = c.number(body.get('threshold', 80), 60, 100)
         voice = body.get('voice', 'local-zh-female')
         import engine
         if voice not in engine.VOICES:
             raise ValueError('声线无效。')
         return dict(seconds=target, shot_count=count, audio=audio, quality=quality,
-                    threshold=threshold, voice=voice, subtitles=body.get('subtitles', True) is True, reuse_reference=reuse_reference)
+                    threshold=threshold, voice=voice, subtitles=body.get('subtitles', True) is True, reuse_reference=reuse_reference, hybrid_render=hybrid_render, omit_h3_audio=omit_h3_audio)
 
     def create(self, source_id, body):
         source = self.studio.project(source_id)
@@ -350,11 +354,12 @@ class Production:
     async def plan(self, run, agents):
         run.update(state='planning', message='总导演拆镜，编剧/摄影/美术并行协作')
         self.store.save(run)
-        current = await agents.call('director-plan', c.PLAN_PROMPT, self.context(run), lambda v: c.plan(v, run))
+        prompt = c.PLAN_PROMPT + (c.HYBRID_PROMPT if run['options'].get('hybrid_render') else '')
+        current = await agents.call('director-plan', prompt, self.context(run), lambda v: c.plan(v, run))
         proposals = await collaborate(*(self.specialist(run, agents, role, current) for role in ('writer', 'camera', 'scene')))
         # Deterministic merge is deliberately not last-writer-wins: all competing
         # proposals remain visible to the director for conflict resolution.
-        current = await agents.call('director-reconcile', c.PLAN_PROMPT + '\n整合全部岗位建议，解决冲突，保留每项需求。',
+        current = await agents.call('director-reconcile', prompt + '\n整合全部岗位建议，解决冲突，保留每项需求。',
                                     dict(self.context(run), base_plan=current, proposals=proposals), lambda v: c.plan(v, run))
         for role in ('continuity', 'sound'):
             proposal = await self.specialist(run, agents, role, current)
@@ -443,7 +448,8 @@ class Production:
             return
         prefix = f"r{run['revision']}-{spec['id']}"
         frame_job = await self.job(run, agents, prefix + '-frame', 'image', shot_id=shot['id'],
-                       reference=refs[0]['image'] if refs else '', label=shot['title'] + ' · 首帧')
+                       reference=refs[0]['image'] if refs else '', label=shot['title'] + ' · 首帧',
+                       omit_h3_audio=run['options'].get('omit_h3_audio', False))
         latest = self.studio.project(run['project_id'])
         self.studio.find_shot(latest, shot['id'])['first'] = frame_job['file']
         self.studio.save(latest)
@@ -483,7 +489,8 @@ class Production:
         # Stable character/scene references are generated once, then inherited by shots.
         for asset in project['assets']:
             if not asset['image'] and asset['prompt']:
-                job = await self.job(run, agents, 'reference-' + asset['id'], 'image', asset_id=asset['id'], label=asset['name'] + ' · 统一参考')
+                job = await self.job(run, agents, 'reference-' + asset['id'], 'image', asset_id=asset['id'], label=asset['name'] + ' · 统一参考',
+                                     omit_h3_audio=run['options'].get('omit_h3_audio', False))
                 latest = self.studio.project(run['project_id'])
                 target = next(a for a in latest['assets'] if a['id'] == asset['id'])
                 target['image'] = job['file']
@@ -516,7 +523,10 @@ class Production:
             project = self.studio.project(run['project_id'])
             shot = self.studio.find_shot(project, run['shot_map'][spec['id']])
             if not shot['clip']:
-                video_job = await self.job(run, agents, prefix + '-video', 'video', shot_id=shot['id'], label=shot['title'], steps=20)
+                still = run['options'].get('hybrid_render') and spec.get('render_mode') == 'still'
+                kind = 'still_render' if still else 'video'
+                video_job = await self.job(run, agents, prefix + '-video', kind, shot_id=shot['id'], label=shot['title'], steps=20,
+                                           omit_h3_audio=run['options'].get('omit_h3_audio', False))
                 latest = self.studio.project(run['project_id'])
                 self.studio.find_shot(latest, shot['id'])['clip'] = video_job['file']
                 self.studio.save(latest)
@@ -626,6 +636,9 @@ class Production:
         audio_only -= dirty
         if not dirty and not audio_only:
             raise ValueError('返工未产生可执行修改，停止避免无意义重复生成。')
+        for spec in current['shots']:
+            if spec['id'] in dirty and spec.get('render_mode') == 'still':
+                spec['render_mode'] = 'video'
         run['revision'] += 1
         run.update(plan=current, plan_hash=fingerprint(current), dirty_shots=sorted(dirty),
                    audio_only_shots=sorted(audio_only))

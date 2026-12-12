@@ -4,7 +4,10 @@ import difflib
 import hashlib
 import json
 import math
+import os
 import re
+import shutil
+import tempfile
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageStat
 import engine
@@ -25,6 +28,74 @@ async def rms_level(path):
     values = re.findall(r'lavfi\.astats\.Overall\.RMS_level=([^\s]+)', levels)
     value = float(values[-1]) if values else float('-inf')
     return round(value, 2) if math.isfinite(value) else None
+
+
+async def transcript_evidence(store, run, agents, audio, length, shot_id):
+    """Reuse only an identical actual WAV, provider configuration and shot within a run."""
+    with audio.open('rb') as stream:
+        audio_digest = await asyncio.to_thread(hashlib.file_digest, stream, 'sha256')
+    provider = run['providers']['asr']
+    identity = dict(schema='asr-evidence-v1', audio_sha256=audio_digest.hexdigest(),
+                    seconds=length, shot_id=shot_id, provider=provider)
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    path = store.folder(run['project_id'], run['id']) / 'asr-evidence' / (key + '.json')
+    try:
+        item = json.loads(path.read_text(encoding='utf-8'))
+        if item.get('identity') == identity and isinstance(item.get('text'), str):
+            receipt = hashlib.sha256(item['text'].encode()).hexdigest()
+            if receipt == item.get('text_sha256'):
+                agents.check()
+                return item['text'], {'audio_sha256': identity['audio_sha256'], 'cache_key': key}
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    transcript = await agents.transcribe(audio, length)
+    write(path, dict(identity=identity, text=transcript,
+                     text_sha256=hashlib.sha256(transcript.encode()).hexdigest()))
+    return transcript, {'audio_sha256': identity['audio_sha256'], 'cache_key': key}
+
+
+def sample_times(length, offset, duration):
+    return sorted(set([.05, length / 2, max(.05, length - .08)] +
+                      [t - offset for t in range(0, int(duration) + 1, max(1, int(duration / 24)))
+                       if offset + .05 < t < offset + length - .05]))
+
+
+async def batch_frames(video, folder, timestamps, stream):
+    """Opt-in CFR batch sampling; preserve frame identity and use lossless images.
+    Unknown/variable PTS, absent packets or any failed extraction use legacy seeks.
+    """
+    if (stream.get('codec_name') != 'h264' or stream.get('avg_frame_rate') != '24/1'
+            or stream.get('r_frame_rate') != '24/1'):
+        return {}
+    try:
+        packet_data = json.loads(await command('ffprobe','-v','error','-select_streams','v:0',
+            '-show_packets','-show_entries','packet=pts_time','-of','json',video))
+        pts = sorted(float(p['pts_time']) for p in packet_data['packets'])
+        if not pts or any(abs(value-i/24) > .00001 for i,value in enumerate(pts)):
+            return {}
+        indices = [math.ceil(float(f'{t:.4f}')*24 - 1e-8) for t in timestamps]
+        if not indices or min(indices) < 0 or max(indices) >= len(pts):
+            return {}
+        unique = sorted(set(indices))
+        expr = '+'.join(f'eq(n,{n})' for n in unique)
+        with tempfile.TemporaryDirectory(prefix='batch-', dir=folder) as staging:
+            staging = Path(staging)
+            await command('ffmpeg','-v','error','-y','-i',video,'-vf',
+                f"select='{expr}',scale=360:640:force_original_aspect_ratio=decrease,format=rgb24",
+                '-fps_mode','vfr','-threads','1','-start_number','0',staging/'%03d.png')
+            files = sorted(staging.glob('*.png'))
+            if len(files) != len(unique):
+                return {}
+            outputs = {}
+            for index, path in zip(unique, files):
+                with Image.open(path) as im:
+                    im.verify()
+                destination = folder/f'batch-frame-{index:05d}.png'
+                shutil.copyfile(path,destination)
+                outputs[index] = destination
+            return {f'{ts:.4f}':outputs[idx] for ts,idx in zip(timestamps,indices)}
+    except (OSError, RuntimeError, TimeoutError, ValueError, TypeError, KeyError):
+        return {}
 
 
 async def evidence(studio, store, run, agents):
@@ -72,19 +143,30 @@ async def evidence(studio, store, run, agents):
         measured['stream_start_delta'] = delta
         if delta > .15:
             errors.append('音视频流起始时间偏差超过 150ms。')
+    batched = {}
+    if os.environ.get('JINGLIU_BATCH_EVIDENCE') == '1' and run.get('kind') != 'learning':
+        timestamps, position = [], 0.0
+        for shot in project['shots']:
+            timestamps.extend(position+t for t in sample_times(shot['seconds'], position, duration))
+            position += shot['seconds']
+        batched = await batch_frames(video, folder, timestamps, v)
+    measured['frame_extraction'] = 'batch_cfr_lossless' if batched else 'legacy_seek'
     frames, index, offset = [], 0, 0.0
     for shot, spec in zip(project['shots'], run['plan']['shots']):
         agents.check()
         length = shot['seconds']
-        times = sorted(set([.05, length / 2, max(.05, length - .08)] +
-                           [t - offset for t in range(0, int(duration) + 1, max(1, int(duration / 24)))
-                            if offset + .05 < t < offset + length - .05]))
+        times = sample_times(length, offset, duration)
         row = dict(id=spec['id'], start=offset, end=offset + length, samples=[], dialogue=shot['dialogue'])
+        if spec.get('render_mode'):
+            row['render_mode'] = spec['render_mode']
         colors = []
         for at in times:
-            path = folder / f'frame-{index:03d}.jpg'
-            await command('ffmpeg', '-v', 'error', '-y', '-ss', f'{offset+at:.4f}', '-i', video,
-                          '-frames:v', '1', '-vf', 'scale=360:640:force_original_aspect_ratio=decrease', '-threads', '1', path)
+            path = batched.get(f'{offset+at:.4f}')
+            if path is None:
+                path = folder / f'frame-{index:03d}.jpg'
+                path.unlink(missing_ok=True)
+                await command('ffmpeg', '-v', 'error', '-y', '-ss', f'{offset+at:.4f}', '-i', video,
+                              '-frames:v', '1', '-vf', 'scale=360:640:force_original_aspect_ratio=decrease', '-threads', '1', path)
             if not path.is_file():
                 errors.append(f"{spec['id']} 在 {offset+at:.2f}s 无法抽帧。")
                 continue
@@ -111,12 +193,8 @@ async def evidence(studio, store, run, agents):
                     errors.append(f"{spec['id']} 台词音轨完全静音或无法测量。")
                 elif level < -60:
                     warnings.append(f"{spec['id']} 台词音量很低（{level:.1f} dB），请核对可听性。")
-                transcript_file = folder / f"{spec['id']}-asr.json"
-                if transcript_file.is_file():
-                    transcript = json.loads(transcript_file.read_text(encoding='utf-8'))['text']
-                else:
-                    transcript = await agents.transcribe(audio, length)
-                    write(transcript_file, {'text': transcript})
+                transcript, evidence_key = await transcript_evidence(store, run, agents, audio, length, spec['id'])
+                write(folder / f"{spec['id']}-asr.json", {'text': transcript, **evidence_key})
                 expected = ''.join(words for _, words in engine.dialogue_lines(shot['dialogue']))
                 similarity = difflib.SequenceMatcher(None, normalized(expected), normalized(transcript), autojunk=False).ratio()
                 row['speech'] = dict(expected=expected, heard=transcript, similarity=round(similarity, 3))

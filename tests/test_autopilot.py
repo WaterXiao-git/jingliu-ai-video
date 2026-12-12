@@ -108,7 +108,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         from aiohttp.test_utils import TestClient, TestServer
         self.tmp=tempfile.TemporaryDirectory(); self.data=Path(self.tmp.name)
         self.calls=[]; self.contexts={}; self.audience_count=0; self.reject_first=False; self.always_reject=False
-        self.backend_calls=[]; self.dialogue=False; self.audio_rework=False; self.use_match=False; self.reference_reuse=False; self.heard='你好信号'; self.pause_backend=False
+        self.backend_calls=[]; self.hybrid=False; self.dialogue=False; self.audio_rework=False; self.use_match=False; self.reference_reuse=False; self.heard='你好信号'; self.pause_backend=False
         self.backend_started=asyncio.Event();self.backend_release=asyncio.Event()
         self.pause_model=False;self.model_started=asyncio.Event();self.model_release=asyncio.Event();self.invalid_learning=False;self.asr_calls=0
         async def completion(request):
@@ -127,6 +127,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
                     strengths=['色彩统一'],problems=['镜头运动较少'],lessons=['在同类动画中用固定颜色与轮廓维持角色识别。'])
             elif role in ('director-plan','director-reconcile'):
                 result=storyboard()
+                if self.hybrid: result['shots'][0]['render_mode']='still'
                 if self.use_match:
                     result['shots'][1]['transition']='match'
                 if self.reference_reuse:
@@ -196,7 +197,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
     def route(self,run): return f"/api/projects/{run['project_id']}/autopilot/runs/{run['id']}"
 
     async def create(self, **options):
-        response=await self.post(f"/api/projects/{self.source['id']}/autopilot/runs",dict(idea='机器人收到信号',topic='科普',seconds=4,shot_count=2,audio=options.get('audio','silent'),quality='quick',reuse_reference=options.get('reuse_reference',False)))
+        response=await self.post(f"/api/projects/{self.source['id']}/autopilot/runs",dict(idea='机器人收到信号',topic='科普',seconds=4,shot_count=2,audio=options.get('audio','silent'),quality='quick',reuse_reference=options.get('reuse_reference',False),hybrid_render=options.get('hybrid_render',False)))
         self.assertEqual(response.status,200);return await response.json()
 
     async def test_no_generation_before_confirmation_and_frozen_contract(self):
@@ -352,6 +353,35 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(finished['review_exhausted'])
         self.assertIn('export',finished);self.assertNotIn('delivery',finished)
         self.assertFalse(finished['reports'][0]['passed'])
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
+    async def test_opt_in_hybrid_renders_still_and_escalates_on_visual_rework(self):
+        self.hybrid=True
+        self.reject_first=True
+        run=await self.wait(await self.create(hybrid_render=True),{'awaiting_confirmation'})
+        await self.post(self.route(run)+'/confirm',dict(version=run['brief_version'],brief=run['brief']))
+        finished=await self.wait(run,{'done'})
+        s1,s2=finished['shot_map']['S1'],finished['shot_map']['S2']
+        self.assertEqual(self.backend_calls,[('image',s1),('image',s2),('video',s2),('image',s1),('video',s1)])
+        self.assertEqual(finished['plan']['shots'][0]['render_mode'],'video')
+        self.assertEqual(finished['reports'][0]['technical']['shots'][0]['render_mode'],'still')
+        self.assertTrue(finished['reports'][1]['passed'])
+        jobs=await (await self.client.get('/api/jobs')).json()
+        still=next(j for j in jobs if j['kind']=='still_render')
+        self.assertEqual(still['performance']['renderer'],'cpu_still')
+        self.assertEqual(still['state'],'done')
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
+    async def test_hybrid_opt_in_reduces_gpu_jobs_without_reducing_review(self):
+        self.hybrid=True
+        run=await self.wait(await self.create(hybrid_render=True),{'awaiting_confirmation'})
+        await self.post(self.route(run)+'/confirm',dict(version=run['brief_version'],brief=run['brief']))
+        finished=await self.wait(run,{'done'})
+        self.assertEqual(finished['usage']['generations'],3)
+        if os.environ.get('JINGLIU_BATCH_EVIDENCE') == '1':
+            self.assertEqual(finished['reports'][0]['technical']['frame_extraction'], 'batch_cfr_lossless')
+        self.assertEqual(self.audience_count,1)
+        self.assertTrue(finished['reports'][0]['passed'])
 
     @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
     async def test_opt_in_quick_preview_uses_existing_asset_without_h3_sketch(self):

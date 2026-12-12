@@ -96,12 +96,22 @@ class NativeImage(unittest.IsolatedAsyncioTestCase):
                              '-threads','1','-c:v','libx264',folder/'sample.mp4')
         (self.project/'renders').mkdir()
         shot=dict(first='',last='',quality='quick',seconds=1,seed=42,prompt='robot',visual='')
-        fake_graph={'8':{'inputs':{}},'17':{},'18':{}}
-        with patch('engine.queue_run.build_api_prompt',return_value=fake_graph):
+        fake_graph={'8':{'inputs':{}},'17':{},'18':{},
+                    '15':{'class_type':'CreateVideo','inputs':{'audio':['21',0]}},
+                    '20':{'class_type':'VAELoader','inputs':{}},
+                    '21':{'class_type':'VAEDecodeAudio','inputs':{'vae':['20',0]}}}
+        with patch('engine.queue_run.build_api_prompt',side_effect=lambda _:__import__('copy').deepcopy(fake_graph)):
             video_job=dict(id='b'*32,kind='video',steps=20)
             result=await self.comfy.video(self.project,{'aspect':'9:16'},shot,video_job,lambda *_:None)
             self.assertEqual((self.project/result).read_bytes(),(folder/'sample.mp4').read_bytes())
             self.assertEqual(video_job['performance']['generation']['frames'],39)
+            self.assertIn('audio',self.received[-1]['15']['inputs'])
+            self.assertFalse(video_job['performance']['audio_decode_omitted'])
+            muted_job=dict(id='d'*32,kind='video',steps=20,omit_h3_audio=True)
+            await self.comfy.video(self.project,{'aspect':'9:16'},shot,muted_job,lambda *_:None)
+            self.assertTrue(muted_job['performance']['audio_decode_omitted'])
+            self.assertNotIn('audio',self.received[-1]['15']['inputs'])
+            self.assertNotIn('21',self.received[-1])
             with patch.dict(os.environ,{'JINGLIU_IMAGE_CHECKPOINT':''}):
                 image_job=dict(id='c'*32,kind='image')
                 result=await self.comfy.sketch(self.project,{'aspect':'9:16'},shot,image_job,lambda *_:None)

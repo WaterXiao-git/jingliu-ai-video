@@ -122,6 +122,48 @@ async def draft(session, project, model, brief, count, seconds):
         raise RuntimeError('模型没有返回可用分镜。请缩短输入或减少镜头数量后重试。') from error
 
 
+def omit_h3_audio_decode(graph):
+    """Prune only the known terminal audio branch; leave sampling untouched."""
+    create, decode, loader = (graph.get(k, {}) for k in ('15', '21', '20'))
+    if (create.get('class_type') != 'CreateVideo' or decode.get('class_type') != 'VAEDecodeAudio'
+            or loader.get('class_type') != 'VAELoader' or create.get('inputs', {}).get('audio') != ['21', 0]
+            or decode.get('inputs', {}).get('vae') != ['20', 0]):
+        return False
+    for node_id, node in graph.items():
+        for name, value in node.get('inputs', {}).items():
+            if isinstance(value, list) and len(value) == 2 and value[0] in ('20', '21'):
+                if (node_id, name) not in (('15', 'audio'), ('21', 'vae')):
+                    return False
+    create['inputs'].pop('audio')
+    del graph['21'], graph['20']
+    return True
+
+
+async def render_still(project_dir, project, shot, job, update):
+    """A deliberate static cut uses a real video file, not a fake GPU result."""
+    if not shot.get('first') or shot.get('last'):
+        raise ValueError('静态镜头必须有首帧且没有指定尾帧。')
+    source = (project_dir / shot['first']).resolve()
+    if not source.is_relative_to(project_dir.resolve()) or not source.is_file():
+        raise ValueError('静态镜头参考图缺失或路径无效。')
+    width, height = {'quick': (320,576), 'normal': (480,864), 'detail': (768,1344)}[shot['quality']]
+    if project['aspect'] == '16:9':
+        width, height = height, width
+    frames = round(shot['seconds'] * FPS)
+    path = project_dir / 'renders' / (job['id'] + '.mp4')
+    temporary = path.with_suffix('.tmp.mp4')
+    update(10, 'CPU 静态镜头渲染')
+    await command('ffmpeg', '-v', 'error', '-y', '-loop', '1', '-framerate', str(FPS), '-i', source,
+                  '-vf', f'scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1,format=yuv420p',
+                  '-an', '-frames:v', str(frames), '-threads', '2', '-c:v', 'libx264', '-preset', 'fast', '-crf', '19', temporary)
+    info = await probe(temporary)
+    if abs(float(info['format']['duration']) - frames/FPS) > .1:
+        raise RuntimeError('静态镜头时长异常。')
+    temporary.replace(path)
+    job.setdefault('performance', {})['renderer'] = 'cpu_still'
+    return 'renders/' + path.name
+
+
 class ComfyEngine:
     def __init__(self, session, data):
         self.session = session
@@ -272,6 +314,8 @@ class ComfyEngine:
                     graph['8']['inputs'].pop(key, None)
                 graph.pop('17', None)
                 graph.pop('18', None)
+        if graph is not None:
+            perf['audio_decode_omitted'] = omit_h3_audio_decode(graph) if job.get('omit_h3_audio') is True else False
         perf['prepare_seconds'] = performance.elapsed(stage)
         return await self.run_graph(project_dir, job, graph, update, 'h3_image' if job['kind'] == 'image' else 'video')
 

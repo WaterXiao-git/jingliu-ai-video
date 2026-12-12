@@ -195,7 +195,9 @@ class Studio:
                 project = self.project(job['project_id'])
                 folder = self.folder(project['id'])
                 if job['kind'] not in ('video', 'image'):
-                    await self.comfy.release()
+                    ram = performance.available_ram() if job['kind'] == 'still_render' else None
+                    if ram is None or ram < 3 * 1024**3 or performance.idle_seconds() <= 0:
+                        await self.comfy.release()
                 if job['kind'] in ('video', 'image'):
                     if job.get('prompt_id'):
                         prompt_id = job['prompt_id']
@@ -232,6 +234,13 @@ class Studio:
                             sketch.update(first=job['reference'], last=job['reference'])
                         path = await self.comfy.sketch(folder, project, sketch, job, update)
                         target[field] = path
+                    job['file'] = path
+                elif job['kind'] == 'still_render':
+                    shot = self.find_shot(project, job['shot_id'])
+                    path = await engine.render_still(folder, project, shot, job, update)
+                    if shot['clip'] and shot['clip'] not in shot['versions']:
+                        shot['versions'].append(shot['clip'])
+                    shot['clip'] = path
                     job['file'] = path
                 elif job['kind'] == 'speech_preflight':
                     await engine.preflight_speech(folder, project, job, update)
@@ -587,7 +596,7 @@ def api(studio):
             studio.save_job(job)
             studio.wake.set()
             return web.json_response(job)
-        fields = {key: copy.deepcopy(job[key]) for key in ('shot_id', 'asset_id', 'label', 'options', 'steps', 'reference', 'renderer', 'image_checkpoint', 'seed', 'speech_preflight', 'speech_shots', 'voice') if key in job}
+        fields = {key: copy.deepcopy(job[key]) for key in ('shot_id', 'asset_id', 'label', 'options', 'steps', 'reference', 'renderer', 'image_checkpoint', 'seed', 'speech_preflight', 'speech_shots', 'voice', 'omit_h3_audio') if key in job}
         return web.json_response(studio.enqueue(project, job['kind'], **fields))
 
     return routes

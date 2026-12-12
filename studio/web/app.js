@@ -12,7 +12,7 @@ const pages = [
 const icons = {plus:'M12 5v14 M5 12h14', play:'M8 5l12 7-12 7z', arrow:'M4 12h15 M14 7l5 5-5 5', image:pages[2][2], download:pages[5][2]};
 const kinds = {character:'角色', scene:'场景', prop:'道具'};
 const states = {queued:['排队','warn'], running:['进行中','run'], done:['完成','good'], failed:['失败','fail'], cancelled:['已取消','']};
-const jobKinds = {draft:'剧本',image:'参考草图',video:'图生视频',export:'导出',speech_preflight:'配音预检'};
+const jobKinds = {draft:'剧本',image:'参考草图',video:'图生视频',export:'导出',speech_preflight:'配音预检',still_render:'CPU 静态镜头'};
 const $ = (selector, root = document) => root.querySelector(selector);
 const state = { page:'projects', projects:[], project:null, shot:null, result:null, jobs:[], status:{models:[],voices:{}}, busy:false, changed:false };
 const content = $('#content');

@@ -87,6 +87,14 @@ PLAN_PROMPT = '''你是总导演，依据冻结需求拆解成完整可执行的
 不要把台词或复杂文字放进生成画面；字幕由镜流排版。不得声称已生成或看过视频。'''
 
 
+HYBRID_PROMPT = """
+仅当 options.hybrid_render=true 时，shots 可以添加 render_mode（video 或 still）。
+still 仅适用于明确需要静态画面、封面、展示素材等无需动作的 cut 镜头。
+需要动作、口型、人物表演、动态镜头或 match 时必须使用 video。
+still 是单张参考图停留，不生成文字或复杂图表。默认 video。
+"""
+
+
 def plan(value, run):
     object_value(value)
     rows = value.get('shots')
@@ -124,6 +132,18 @@ def plan(value, run):
         if transition not in ('cut', 'match') or i == 0 and transition != 'cut':
             raise ValueError('转场只能为 cut/match；首镜必须 cut。')
         shot['transition'] = transition
+        if run['options'].get('hybrid_render'):
+            mode = s.get('render_mode', 'video')
+            if mode not in ('video', 'still'):
+                raise ValueError('渲染模式须为 video 或 still。')
+            # Only explicit offscreen narration or silence can use a still.
+            lips = any(word in req['text'].casefold() for req in run['brief']['requirements']
+                       for word in ('口型', '唇形', '唇同步', 'lip sync', 'lip-sync', 'lipsync'))
+            if mode == 'still' and (transition != 'cut' or lips or
+                    (shot['dialogue'] and not all(line.strip().startswith(('旁白：','旁白:', '画外音：','画外音:', '解说：','解说:'))
+                        for line in shot['dialogue'].splitlines() if line.strip()))):
+                mode = 'video'
+            shot['render_mode'] = mode
         if run['options']['audio'] == 'silent' and shot['dialogue']:
             raise ValueError('无声模式不能包含台词。')
         if len(shot['dialogue']) > shot['seconds'] * 5 + 16:
