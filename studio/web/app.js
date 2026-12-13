@@ -153,6 +153,7 @@ function shotsPage() {
     </div><div class="preview-col"><div class="preview-card"><header><span>${shot.clip?'镜头视频':'画面预览'}</span>${badge(p.aspect)}</header><div class="video-frame">${output}</div><footer class="actions">${upload('导入视频','clip','video/*,.mkv')}${shot.clip?`<a class="button small quiet" href="${media(shot.clip)}?download=1" download>下载片段</a>${button('清除当前片段','clear-clip','quiet small')}`:''}</footer></div>
     ${history.length?`<select class="version-select" data-version aria-label="切换历史片段"><option value="">历史片段 (${history.length})</option>${options(history.map((file,i)=>[file,`切换到历史片段 ${i+1}`]),'')}</select>`:''}
     <div class="reference-grid">${refPicker('first','首帧',shot.first)}${refPicker('last','尾帧（可选）',shot.last)}</div>
+    <label class="field"><span><input id="shot-free-end" type="checkbox" ${shot.last?'disabled':''}> 本次单镜自由尾帧（实验）</span><small>没有指定尾帧时，不再强制回到首帧；指定尾帧或批量生成不受影响。</small></label>
     <div class="actions">${!shot.first?button('生成首帧草图','sketch-shot','quiet small'):''}${button('复制首帧提示词','copy-frame-prompt','quiet small')}</div>
     </div></div><div class="form-end">${button('移除镜头','remove-shot','danger small')}<div class="actions"><span id="save-indicator" class="muted">已保存</span><button class="button quiet" type="submit">保存修改</button>${button(shot.clip?'重新生成镜头':'生成这个镜头','generate-shot','primary','','play')}</div></div></fieldset></form></section></div>`;
 }
@@ -167,6 +168,11 @@ function jobPerformance(job) {
   add(({cold:'引擎冷启动',warm:'引擎复用',starting:'引擎启动等待'})[p.engine]||'引擎就绪',p.engine_ready_seconds);
   add('Comfy 等待',p.comfy_wait_seconds);
   if(p.renderer==='native_image') parts.push('独立 2D 图片');
+  if(p.implicit_end_omitted===true) parts.push('自由尾帧');
+  if(p.generation?.padding_frames>0) parts.push('模型帧长补齐 '+p.generation.padding_frames+' 帧');
+  if(p.sampler_status==='cached') parts.push('采样节点命中缓存（非推理测速）');
+  if(p.sampler_status==='execution_observed') parts.push('已观察到采样节点执行');
+  if(p.sampler_status==='not_observed'||p.sampler_status==='conflicting_evidence') parts.push('采样执行证据不足');
   add('图片采样节点观察',p.node_observed_seconds?.['36']);
   add('采样节点观察',p.node_observed_seconds?.['13']);
   add('视频解码节点观察',p.node_observed_seconds?.['14']);
@@ -309,7 +315,7 @@ async function dispatch(buttonEl) {
     case 'remove-shot': if(confirm('将该镜头从当前时间线移除？')){await mutate('/shots',{action:'remove',id:selectedShot().id});state.shot=null;render();}break;
     case 'clear-ref': await saveShot({[slot]:''});break;
     case 'clear-clip': if(confirm('清除当前片段并保留在历史片段中？')) await saveShot({clip:''});break;
-    case 'generate-shot': if(await saveShot({},false)) await queue({kind:'video',shot_id:selectedShot().id});break;
+    case 'generate-shot': if(await saveShot({},false)) await queue({kind:'video',shot_id:selectedShot().id,free_end_frame:$('#shot-free-end')?.checked===true});break;
     case 'sketch-shot': if(await saveShot({},false)) await queue({kind:'image',shot_id:selectedShot().id});break;
     case 'copy-frame-prompt': {
       const shot=formValues($('#shot-form'));

@@ -8,6 +8,8 @@ import os
 import shutil
 import time
 import uuid
+from aiohttp import web
+from PIL import Image
 from pathlib import Path
 
 import engine
@@ -23,6 +25,17 @@ ACTIVE = {'expanding', 'planning', 'producing', 'reviewing', 'reworking', 'learn
 
 def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+
+def free_end_allowed(run, spec):
+    """An opt-in must not override a frozen explicit looping/end requirement."""
+    if not run['options'].get('free_end_frame'):
+        return False
+    text = '\n'.join([r['text'] for r in run['brief']['requirements']] +
+                     [spec.get(k,'') for k in ('visual','prompt','camera','continuity')]).casefold()
+    return not any(token in text for token in ('首尾一致', '首尾相同','无缝循环','循环播放','回到首帧','回到起点',
+                                               'seamless loop','looping','return to the first frame','same first and last'))
 
 
 async def collaborate(*coroutines):
@@ -124,7 +137,9 @@ class Production:
         hybrid_render = body.get('hybrid_render', False)
         omit_h3_audio = body.get('omit_h3_audio', False)
         technical_first = body.get('technical_first', False)
-        if any(type(v) is not bool for v in (hybrid_render, omit_h3_audio, technical_first)):
+        free_end_frame = body.get('free_end_frame', False)
+        motion_first_reuse = body.get('motion_first_reuse', False)
+        if any(type(v) is not bool for v in (hybrid_render, omit_h3_audio, technical_first, free_end_frame, motion_first_reuse)):
             raise ValueError('渲染优化选项须为布尔值。')
         threshold = c.number(body.get('threshold', 80), 60, 100)
         voice = body.get('voice', 'local-zh-female')
@@ -132,7 +147,7 @@ class Production:
         if voice not in engine.VOICES:
             raise ValueError('声线无效。')
         return dict(seconds=target, shot_count=count, audio=audio, quality=quality,
-                    threshold=threshold, voice=voice, subtitles=body.get('subtitles', True) is True, reuse_reference=reuse_reference, hybrid_render=hybrid_render, omit_h3_audio=omit_h3_audio, technical_first=technical_first)
+                    threshold=threshold, voice=voice, subtitles=body.get('subtitles', True) is True, reuse_reference=reuse_reference, hybrid_render=hybrid_render, omit_h3_audio=omit_h3_audio, technical_first=technical_first, free_end_frame=free_end_frame, motion_first_reuse=motion_first_reuse)
 
     def create(self, source_id, body):
         source = self.studio.project(source_id)
@@ -338,6 +353,9 @@ class Production:
     async def specialist(self, run, agents, role, current, feedback=None):
         context = dict(self.context(run), plan=current, feedback=feedback or [])
         system = c.ROLES[role] + '\n只返回 JSON: {"patches":[{"id":"S1","字段":"修改内容"}],"messages":["给其他岗位的明确协作提醒"]}。可修改字段仅限：' + ','.join(sorted(c.FIELDS[role]))
+        if role == 'camera' and run['options'].get('motion_first_reuse') and any(
+                i.get('repair_scope') == 'motion_only' for i in feedback or []):
+            system += '\n明确标注 motion_only 的镜头仅适合修改 camera 中的运镜速度/轨迹；首帧构图、人物、场景、prompt 等保持原样。若实际需改其它字段，请正常修改，由系统使用完整返工。'
         for attempt in range(2):
             proposal = await agents.call(role, system, context, lambda v: c.patches(v, role, current),
                                          worker=(attempt == 0))
@@ -420,13 +438,25 @@ class Production:
         shot.update(title=spec['title'], seconds=spec['seconds'], visual=spec['visual'], dialogue=spec['dialogue'],
                     quality=run['options']['quality'], seed=int(hashlib.sha256((run['id']+spec['id']).encode()).hexdigest()[:8], 16),
                     prompt='\n'.join([spec['prompt'], run['plan']['style_bible'], spec['camera'], spec['scene'], spec['continuity']]))
+        keep_first = False
         if run.get('applied_revision', {}).get(spec['id']) != run['revision']:
             if shot['clip']:
                 shot['versions'].append(shot['clip'])
-            shot.update(first='', last='', clip='')
+            if (run.get('motion_first_revision') == run['revision']
+                    and spec['id'] in run.get('motion_first_reuse_shots', []) and shot['first'] and not shot['last']):
+                try:
+                    source = self.studio.media_file(project, shot['first'], {'.png','.jpg','.jpeg','.webp'})
+                    with Image.open(source) as image:
+                        image.verify()
+                    keep_first = True
+                except (OSError, ValueError, web.HTTPException):
+                    pass
+            shot.update(first=shot['first'] if keep_first else '', last='', clip='')
             run.setdefault('applied_revision', {})[spec['id']] = run['revision']
         self.studio.save(project)
         self.store.save(run)
+        if keep_first:
+            self.store.event(run, 'camera', 'jingliu', 'motion_first_reused', {'shot':spec['id']})
         return project, shot
 
     async def prepare_first_frame(self, run, agents, spec, project, shot, previous=None):
@@ -545,7 +575,8 @@ class Production:
                 still = run['options'].get('hybrid_render') and spec.get('render_mode') == 'still'
                 kind = 'still_render' if still else 'video'
                 video_job = await self.job(run, agents, prefix + '-video', kind, shot_id=shot['id'], label=shot['title'], steps=20,
-                                           omit_h3_audio=run['options'].get('omit_h3_audio', False))
+                                           omit_h3_audio=run['options'].get('omit_h3_audio', False),
+                                           free_end_frame=free_end_allowed(run, spec))
                 latest = self.studio.project(run['project_id'])
                 self.studio.find_shot(latest, shot['id'])['clip'] = video_job['file']
                 self.studio.save(latest)
@@ -605,10 +636,11 @@ class Production:
                                 aspect=run['aspect'], metrics=metrics, genre_rubric=c.GENRES[run['brief']['genre']],
                                 shots=[{'id': s['id'], 'seconds': s['seconds']} for s in run['plan']['shots']])
         vision_start = time.monotonic()
+        review_prompt = c.REVIEW_PROMPT + (c.MOTION_REVIEW_PROMPT if run['options'].get('motion_first_reuse') else '')
         results = await collaborate(*(group(role) for role in c.ROLES),
-            agents.call('director-final', c.REVIEW_PROMPT + '\n职责：逐项核对冻结需求和全片交付。',
+            agents.call('director-final', review_prompt + '\n职责：逐项核对冻结需求和全片交付。',
                         context, lambda v: c.review(v, run), images=sheets, profile='vision'),
-            agents.call('audience', c.REVIEW_PROMPT + '\n职责：作为首次观看此片的独立观众，评价观感、画面完整度、节奏和音画。',
+            agents.call('audience', review_prompt + '\n职责：作为首次观看此片的独立观众，评价观感、画面完整度、节奏和音画。',
                         audience_context, lambda v: c.review(v, run), images=sheets, profile='vision'))
         evaluations, director, audience = dict(results[:-2]), results[-2], results[-1]
         threshold = run['options']['threshold']
@@ -703,11 +735,27 @@ class Production:
                 audio_only.add(sid)
             else:
                 dirty.add(sid)
+        # Only explicit motion-only feedback, one narrow camera-only edit,
+        # existing dynamic shot, no previous reuse attempt. Any other feedback
+        # targeting the shot (including a global issue) stays full rework.
+        motion_first = set()
+        attempted = set(run.get('motion_first_attempted', []))
+        if run['options'].get('motion_first_reuse') and not needs_lips:
+            for old, new in zip(original['shots'], current['shots']):
+                sid = new['id']
+                issues = [i for i in run['feedback'] if not i['shot_ids'] or sid in i['shot_ids']]
+                changes = {key for key in old if old[key] != new[key]}
+                if (sid in dirty and sid not in attempted and issues and all(
+                    i['owner'] == 'camera' and i.get('repair_scope') == 'motion_only' and i['shot_ids']
+                    for i in issues) and changes == {'camera'} and old.get('render_mode','video') == 'video'
+                    and narration(old) and narration(new)):
+                    motion_first.add(sid)
         # A changed predecessor invalidates every subsequent match-cut chain.
         # Audio-only changes leave last-frame dependencies intact.
         for i, shot in enumerate(current['shots']):
             if i and shot['transition'] == 'match' and current['shots'][i-1]['id'] in dirty:
                 dirty.add(shot['id'])
+                motion_first.discard(shot['id'])
         audio_only -= dirty
         if not dirty and not audio_only:
             raise ValueError('返工未产生可执行修改，停止避免无意义重复生成。')
@@ -716,7 +764,8 @@ class Production:
                 spec['render_mode'] = 'video'
         run['revision'] += 1
         run.update(plan=current, plan_hash=fingerprint(current), dirty_shots=sorted(dirty),
-                   audio_only_shots=sorted(audio_only))
+                   audio_only_shots=sorted(audio_only), motion_first_revision=run['revision'],
+                   motion_first_reuse_shots=sorted(motion_first), motion_first_attempted=sorted(attempted | motion_first))
         write(self.store.folder(run['project_id'], run['id']) / f"revision-{run['revision']}" / 'plan.json', current)
         self.store.save(run)
 

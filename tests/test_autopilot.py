@@ -108,7 +108,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         from aiohttp.test_utils import TestClient, TestServer
         self.tmp=tempfile.TemporaryDirectory(); self.data=Path(self.tmp.name)
         self.calls=[]; self.models_seen=[]; self.worker_reject=False; self.contexts={}; self.audience_count=0; self.technical_retry=False; self.delayed_vision=False; self.vision_active=0; self.vision_max=0; self.vision_done=[]; self.director_overlap=False; self.reject_first=False; self.always_reject=False
-        self.backend_calls=[]; self.hybrid=False; self.dialogue=False; self.dialogue_text='你好信号'; self.audio_rework=False; self.use_match=False; self.reference_reuse=False; self.heard='你好信号'; self.pause_backend=False
+        self.backend_calls=[]; self.motion_rejects=0; self.motion_change_prompt=False; self.backend_detail=[]; self.hybrid=False; self.dialogue=False; self.dialogue_text='你好信号'; self.audio_rework=False; self.use_match=False; self.reference_reuse=False; self.heard='你好信号'; self.pause_backend=False
         self.backend_started=asyncio.Event();self.backend_release=asyncio.Event()
         self.pause_model=False;self.model_started=asyncio.Event();self.model_release=asyncio.Event();self.invalid_learning=False;self.asr_calls=0
         async def completion(request):
@@ -147,6 +147,9 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
                 if context.get('feedback'):
                     result['patches']=[dict(id='S1',dialogue='旁白：新的信号')] if (role=='sound' and self.audio_rework) else [
                         dict(id='S1',prompt=context['plan']['shots'][0]['prompt']+' Warm light, clearly visible robot.')]
+                    if role=='camera' and self.motion_rejects:
+                        field='prompt' if self.motion_change_prompt else 'camera'
+                        result['patches']=[dict(id='S1',**{field:context['plan']['shots'][0][field]+' Slower pan.'})]
             elif role.endswith('supervisor'):
                 failed=self.worker_reject and role=='camera-supervisor' and self.calls.count(role)==1
                 result={'passed':not failed,'issues':['摄影方案需补足构图'] if failed else []}
@@ -157,6 +160,9 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
                     if self.audio_rework and self.audience_count==1:
                         result['scores']['audio_visual']=45
                         result['issues']=[dict(owner='sound',shot_ids=['S1'],message='S1 独立配音台词需要调整，不涉及画面或口型。',repair_scope='audio_only')]
+                    elif self.motion_rejects >= self.audience_count:
+                        result['scores']['pacing']=45
+                        result['issues']=[dict(owner='camera',shot_ids=['S1'],message='S1 首帧构图正确，只修运镜速度。',repair_scope='motion_only')]
                     elif self.always_reject or self.reject_first and self.audience_count==1:
                         result['scores']['aesthetics']=45
                         result['issues']=[dict(owner='camera',shot_ids=['S1'],message='S1 构图不够清楚，请加强信号可见性。')]
@@ -173,6 +179,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         async def fake_video(comfy,folder,project,shot,job,update):
             import engine
             self.backend_calls.append((job['kind'],job.get('shot_id')))
+            self.backend_detail.append((job['kind'],job.get('shot_id'),shot.get('first'),job.get('free_end_frame',False)))
             if self.pause_backend:
                 self.pause_backend=False;self.backend_started.set();await self.backend_release.wait()
             relative=f"{'assets' if job['kind']=='image' else 'renders'}/{job['id']}.{'png' if job['kind']=='image' else 'mp4'}"
@@ -208,7 +215,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
     def route(self,run): return f"/api/projects/{run['project_id']}/autopilot/runs/{run['id']}"
 
     async def create(self, **options):
-        response=await self.post(f"/api/projects/{self.source['id']}/autopilot/runs",dict(idea='机器人收到信号',topic='科普',seconds=4,shot_count=2,audio=options.get('audio','silent'),quality='quick',reuse_reference=options.get('reuse_reference',False),hybrid_render=options.get('hybrid_render',False),technical_first=options.get('technical_first',False)))
+        response=await self.post(f"/api/projects/{self.source['id']}/autopilot/runs",dict(idea='机器人收到信号',topic='科普',seconds=4,shot_count=2,audio=options.get('audio','silent'),quality='quick',reuse_reference=options.get('reuse_reference',False),hybrid_render=options.get('hybrid_render',False),technical_first=options.get('technical_first',False),free_end_frame=options.get('free_end_frame',False),motion_first_reuse=options.get('motion_first_reuse',False)))
         self.assertEqual(response.status,200);return await response.json()
 
     async def test_no_generation_before_confirmation_and_frozen_contract(self):
@@ -221,6 +228,64 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.wait(run,{'cancelled'}))['state'],'cancelled')
         source=await (await self.client.get(f"/api/projects/{self.source['id']}")).json()
         self.assertEqual(source,self.source)
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
+    async def test_motion_rework_reuses_first_and_propagates_match(self):
+        self.motion_rejects=1;self.use_match=True
+        run=await self.wait(await self.create(motion_first_reuse=True,free_end_frame=True),{'awaiting_confirmation'})
+        await self.post(self.route(run)+'/confirm',dict(version=run['brief_version'],brief=run['brief']))
+        finished=await self.wait(run,{'done'})
+        self.assertEqual(finished['revision'],1)
+        self.assertEqual(finished['motion_first_reuse_shots'],['S1'])
+        self.assertEqual(finished['dirty_shots'],['S1','S2'])
+        self.assertEqual(sum(k=='image' for k,_ in self.backend_calls),1)
+        self.assertEqual(sum(k=='video' for k,_ in self.backend_calls),4)
+        shots=finished['shot_map']
+        first=[r for r in self.backend_detail if r[0]=='video' and r[1]==shots['S1']]
+        second=[r for r in self.backend_detail if r[0]=='video' and r[1]==shots['S2']]
+        self.assertEqual(first[0][2],first[1][2])
+        self.assertNotEqual(second[0][2],second[1][2])
+        self.assertTrue(all(r[3] for r in first+second))
+        self.assertTrue(all(not r[3] for r in self.backend_detail if r[0]=='image'))
+        self.assertFalse(finished['reports'][0]['passed'])
+        self.assertTrue(finished['reports'][1]['passed'])
+        self.assertEqual(self.audience_count,2)
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
+    async def test_motion_rework_disabled_control_regenerates_first(self):
+        self.motion_rejects=1;self.use_match=True
+        run=await self.wait(await self.create(),{'awaiting_confirmation'})
+        await self.post(self.route(run)+'/confirm',dict(version=run['brief_version'],brief=run['brief']))
+        finished=await self.wait(run,{'done'})
+        self.assertEqual(finished['motion_first_reuse_shots'],[])
+        self.assertEqual(sum(k=='image' for k,_ in self.backend_calls),2)
+        self.assertEqual(sum(k=='video' for k,_ in self.backend_calls),4)
+        self.assertEqual(self.audience_count,2)
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
+    async def test_motion_rework_second_rejection_escalates_full_first_frame(self):
+        self.motion_rejects=2
+        await self.post('/api/autopilot/config',{'limits':{'max_revisions':2}})
+        run=await self.wait(await self.create(motion_first_reuse=True),{'awaiting_confirmation'})
+        await self.post(self.route(run)+'/confirm',dict(version=run['brief_version'],brief=run['brief']))
+        finished=await self.wait(run,{'done'})
+        self.assertEqual(finished['revision'],2)
+        self.assertEqual(finished['motion_first_reuse_shots'],[])
+        first=[r[2] for r in self.backend_detail if r[0]=='video' and r[1]==finished['shot_map']['S1']]
+        self.assertEqual(len(first),3)
+        self.assertEqual(first[0],first[1])
+        self.assertNotEqual(first[1],first[2])
+        self.assertEqual(self.audience_count,3)
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
+    async def test_motion_rework_prompt_change_uses_full_regeneration(self):
+        self.motion_rejects=1;self.motion_change_prompt=True
+        run=await self.wait(await self.create(motion_first_reuse=True),{'awaiting_confirmation'})
+        await self.post(self.route(run)+'/confirm',dict(version=run['brief_version'],brief=run['brief']))
+        finished=await self.wait(run,{'done'})
+        self.assertEqual(finished['motion_first_reuse_shots'],[])
+        first=[r[2] for r in self.backend_detail if r[0]=='video' and r[1]==finished['shot_map']['S1']]
+        self.assertNotEqual(first[0],first[1])
 
     @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed for actual media integration')
     async def test_real_export_reviews_targeted_rework_and_delivery(self):

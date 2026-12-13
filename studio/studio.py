@@ -531,6 +531,8 @@ def api(studio):
             require(bool(os.environ.get('JINGLIU_REGION')), '请先通过部署工具确认模型许可并启动工作台。', 409)
         if kind == 'video':
             steps = body.get('steps', 20)
+            free_end_frame = body.get('free_end_frame', False)
+            require(type(free_end_frame) is bool, '自由尾帧选项须为布尔值。')
             require(type(steps) is int and 4 <= steps <= 40, '采样步数请使用 4–40 的整数。')
             shots = [studio.find_shot(project, body['shot_id'])] if body.get('shot_id') else [s for s in project['shots'] if s['first'] and not s['clip']]
             require(shots, '没有待生成的镜头。请先选择首帧，或在单镜头页面重新生成。')
@@ -540,7 +542,7 @@ def api(studio):
                 if shot['last']:
                     studio.media_file(project, shot['last'], IMAGE_EXT)
                 require(shot['prompt'] or shot['visual'], f"请为「{shot['title']}」填写动作提示词。")
-            jobs = [studio.enqueue(project, 'video', shot_id=shot['id'], label=shot['title'], steps=steps) for shot in shots]
+            jobs = [studio.enqueue(project, 'video', shot_id=shot['id'], label=shot['title'], steps=steps, free_end_frame=free_end_frame) for shot in shots]
         elif kind == 'image':
             if body.get('asset_id'):
                 asset = next((a for a in project['assets'] if a['id'] == body['asset_id']), None)
@@ -596,7 +598,7 @@ def api(studio):
             studio.save_job(job)
             studio.wake.set()
             return web.json_response(job)
-        fields = {key: copy.deepcopy(job[key]) for key in ('shot_id', 'asset_id', 'label', 'options', 'steps', 'reference', 'renderer', 'image_checkpoint', 'seed', 'speech_preflight', 'speech_tokens', 'speech_shots', 'voice', 'omit_h3_audio') if key in job}
+        fields = {key: copy.deepcopy(job[key]) for key in ('shot_id', 'asset_id', 'label', 'options', 'steps', 'reference', 'renderer', 'image_checkpoint', 'seed', 'speech_preflight', 'speech_tokens', 'speech_shots', 'voice', 'omit_h3_audio', 'free_end_frame') if key in job}
         return web.json_response(studio.enqueue(project, job['kind'], **fields))
 
     return routes

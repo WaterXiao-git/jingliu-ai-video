@@ -119,6 +119,56 @@ class NativeImage(unittest.IsolatedAsyncioTestCase):
             with Image.open(self.project/result) as png:
                 self.assertEqual(png.format,'PNG')
 
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg needed')
+    async def test_h3_free_end_exact_graph_and_explicit_end_controls(self):
+        from test_phase3 import Graph
+        self.h3_output=True
+        folder=self.comfy.output_dir/'video';folder.mkdir(parents=True)
+        await engine.command('ffmpeg','-v','error','-y','-f','lavfi','-i','color=blue:s=80x144:r=24:d=1',
+                             '-threads','1','-c:v','libx264',folder/'sample.mp4')
+        (self.project/'renders').mkdir()
+        first='assets/first.png';last='assets/last.png'
+        Image.new('RGB',(320,576),'blue').save(self.project/first)
+        Image.new('RGB',(320,576),'red').save(self.project/last)
+        shot=dict(first=first,last='',quality='quick',seconds=1,seed=None,prompt='robot',visual='')
+        def graph(overrides):
+            result=Graph().graph()
+            for key,value in overrides.items():
+                node,field=key.split('.',1);result[node]['inputs'][field]=value
+            return result
+        with patch('engine.queue_run.build_api_prompt',side_effect=graph):
+            for n,explicit,flag,kind in ((1,'',False,'video'),(2,'',True,'video'),(3,last,True,'video'),(4,'',True,'image')):
+                shot['last']=explicit
+                job=dict(id=str(n)*32,kind=kind,steps=20,free_end_frame=flag)
+                await self.comfy.video(self.project,{'aspect':'9:16'},shot,job,lambda *_:None)
+                actual=self.received[-1]
+                omitted=flag and not explicit and kind=='video'
+                self.assertEqual(job['performance']['implicit_end_omitted'],omitted)
+                self.assertEqual(actual['8']['inputs']['first_frame'],['17',0])
+                self.assertEqual('18' in actual,not omitted)
+                self.assertEqual('last_frame' in actual['8']['inputs'],not omitted)
+                staged=list((self.comfy.input_dir/'drama_studio'/job['id']).glob('last.*'))
+                self.assertEqual(bool(staged),not omitted)
+                self.assertEqual(job['performance']['generation']['seed'],job['seed'])
+                if explicit:
+                    self.assertEqual(staged[0].read_bytes(),(self.project/last).read_bytes())
+                if omitted:
+                    self.assertEqual(actual['13']['inputs'],Graph().graph()['13']['inputs'])
+                    before=len(self.received)
+                    await self.comfy.video(self.project,{'aspect':'9:16'},shot,job,lambda *_:None)
+                    self.assertEqual(len(self.received),before)
+                    # Lost backend prompt: requeue same logical job uses the
+                    # persisted seed and exactly the same native graph options.
+                    job.pop('prompt_id')
+                    await self.comfy.video(self.project,{'aspect':'9:16'},shot,job,lambda *_:None)
+                    self.assertEqual(len(self.received),before+1)
+                    self.assertEqual(self.received[-1],actual)
+            shot.update(first='',last='')
+            job=dict(id='5'*32,kind='video',free_end_frame=True)
+            await self.comfy.video(self.project,{'aspect':'9:16'},shot,job,lambda *_:None)
+            self.assertEqual(job['performance']['end_anchor'],'none')
+            self.assertNotIn('17',self.received[-1]);self.assertNotIn('18',self.received[-1])
+
     def test_cannot_pick_unrelated_png(self):
         outside=self.comfy.output_dir/'unrelated.png';outside.parent.mkdir(parents=True);outside.write_bytes(b'x')
         entry={'outputs':{'38':{'images':[{'filename':'unrelated.png','subfolder':'','type':'output'}]}}}

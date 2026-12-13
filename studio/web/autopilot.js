@@ -28,6 +28,8 @@ window.JingliuAuto = (() => {
       <div class="field-row">${field('声音',`<select name="audio"><option value="tts">本地配音与字幕</option><option value="silent">无声视频</option></select>`)}${field('默认声线',`<select name="voice">${options(Object.entries(state.status.voices||{'local-zh-female':'本地中文女声'}),'local-zh-female')}</select>`)}${field('画面规格',`<select name="quality"><option value="normal">标准</option><option value="quick">快速试拍</option><option value="detail">精细</option></select>`)}</div>
       <label class="field"><span><input type="checkbox" name="hybrid_render"> 混合渲染（实验）</span><small>仅允许导演将不需要动作的静态 cut 镜头交给 CPU；仍完整审核，画面返工自动升级为视频。</small></label>
       <label class="field"><span><input type="checkbox" name="technical_first"> 技术检测优先（实验）</span><small>明显不合格的候选先修复，再进行完整独立视觉审阅；仅画外旁白错误时可保留画面重做配音。</small></label>
+      <label class="field"><span><input type="checkbox" name="free_end_frame"> 自由尾帧（实验）</span><small>仅未指定尾帧的动态 H3 镜头不再默认回到首帧；明确尾帧与草图保留原工作流。</small></label>
+      <label class="field"><span><input type="checkbox" name="motion_first_reuse"> 纯运镜返工复用首帧（实验）</span><small>仅有明确运镜问题且构图未变时，尝试保留首帧；失败则恢复完整返工。</small></label>
       <label class="field"><span><input type="checkbox" name="omit_h3_audio"> 跳过 H3 原声解码（实验）</span><small>独立配音或静音时可选；生成的镜头不保留原声。采样参数不变。</small></label>
       <label class="field"><span><input type="checkbox" name="reuse_reference"> 快速试拍直用单张参考图</span><small>仅快速试拍、首次制作且单一参考时可跳过首帧重绘；可能影响构图，仍接受完整审核。正式制作及视觉返工重新设计首帧。</small></label>
       ${field('继承的风格',`<select name="inherit_style"><option value="">新风格，不继承</option>${data.styles.map(m=>`<option value="${m.id}">${esc(m.topic+' · '+m.name)}</option>`).join('')}</select>`)}
@@ -45,7 +47,7 @@ window.JingliuAuto = (() => {
       ${field('画面风格',textarea('style',b.style,3))}${field('结尾与收束',textarea('ending',b.ending,2))}
       ${field('逐项验收要求（每行一条）',textarea('requirements',b.requirements.map(x=>x.text).join('\n'),7),'导演和独立观众会对照每一条要求检查实际成片。')}
       ${field('补充假设（每行一条，可删除）',textarea('assumptions',b.assumptions.join('\n'),3),'这些是创意顾问补全的设定，请确认符合你的想法。')}
-      <p class="subtle">${esc(r.options.seconds)} 秒 · ${r.options.shot_count} 镜 · ${esc(r.aspect)} · ${r.options.audio==='tts'?'配音字幕':'无声'}${r.options.reuse_reference?' · 快速首帧直用':''}。${r.options.hybrid_render?' 混合渲染实验。':''}${r.options.omit_h3_audio?' 跳过原声解码。':''}${r.options.technical_first?' 技术检测优先。':''}需改变时长或镜头数时，请停止并创建新任务。</p>
+      <p class="subtle">${esc(r.options.seconds)} 秒 · ${r.options.shot_count} 镜 · ${esc(r.aspect)} · ${r.options.audio==='tts'?'配音字幕':'无声'}${r.options.reuse_reference?' · 快速首帧直用':''}。${r.options.hybrid_render?' 混合渲染实验。':''}${r.options.omit_h3_audio?' 跳过原声解码。':''}${r.options.technical_first?' 技术检测优先。':''}${r.options.free_end_frame?' 自由尾帧实验。':''}${r.options.motion_first_reuse?' 运镜返工复用实验。':''}需改变时长或镜头数时，请停止并创建新任务。</p>
       <div class="actions"><button type="submit" class="button primary">确认需求，开始自动制作</button>${autoButton('停止此任务','cancel')}</div></form>`):'';
     return `<div class="auto-hero"><span class="auto-orb">✦</span><div><h2>一个想法，一支创作团队</h2><p>你确认故事与要求。导演组织编剧、摄影、美术、衔接和声音协作，监督员检查每项交付，独立观众决定是否合格。</p></div></div>`+
       (r?`<div class="notice">最近任务：${esc(labels[r.state]||r.state)} · ${esc(r.message)} ${autoButton('查看团队','monitor')}</div>`:'')+confirm+panel('开始一次新创作',form);
@@ -104,7 +106,7 @@ window.JingliuAuto = (() => {
     if(!form.reportValidity())return;
     const f=Object.fromEntries(new FormData(form));
     if(form.id==='auto-create'){
-      const r=await api(`/projects/${state.project.id}/autopilot/runs`,'POST',{...f,seconds:Number(f.seconds),shot_count:Number(f.shot_count),asset_ids:new FormData(form).getAll('asset_ids'),reuse_reference:form.elements.reuse_reference.checked,hybrid_render:form.elements.hybrid_render.checked,omit_h3_audio:form.elements.omit_h3_audio.checked,technical_first:form.elements.technical_first.checked,inherit_project_memory:form.elements.inherit_project_memory.checked});
+      const r=await api(`/projects/${state.project.id}/autopilot/runs`,'POST',{...f,seconds:Number(f.seconds),shot_count:Number(f.shot_count),asset_ids:new FormData(form).getAll('asset_ids'),reuse_reference:form.elements.reuse_reference.checked,hybrid_render:form.elements.hybrid_render.checked,omit_h3_audio:form.elements.omit_h3_audio.checked,technical_first:form.elements.technical_first.checked,free_end_frame:form.elements.free_end_frame.checked,motion_first_reuse:form.elements.motion_first_reuse.checked,inherit_project_memory:form.elements.inherit_project_memory.checked});
       data.run=r;data.tab='monitor';await loadProjects();await openProject(r.project_id,'autopilot');await load();
     }else if(form.id==='auto-confirm'){
       const lines=v=>v.split('\n').map(x=>x.trim()).filter(Boolean);

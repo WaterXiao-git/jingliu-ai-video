@@ -139,6 +139,23 @@ def omit_h3_audio_decode(graph):
     return True
 
 
+def omit_implicit_h3_end(graph):
+    """Only remove the known native terminal conditioning edge, not explicit ends."""
+    cond, first, last = (graph.get(k, {}) for k in ('8', '17', '18'))
+    if (cond.get('class_type') != 'MiniMaxH3ImageToVideo'
+            or first.get('class_type') != 'LoadImage' or last.get('class_type') != 'LoadImage'
+            or cond.get('inputs', {}).get('first_frame') != ['17', 0]
+            or cond.get('inputs', {}).get('last_frame') != ['18', 0]):
+        return False
+    for node_id, node in graph.items():
+        for name, value in node.get('inputs', {}).items():
+            if isinstance(value, list) and len(value) == 2 and value[0] == '18':
+                if (node_id, name) != ('8', 'last_frame'):
+                    return False
+    del cond['inputs']['last_frame'], graph['18']
+    return True
+
+
 async def render_still(project_dir, project, shot, job, update):
     """A deliberate static cut uses a real video file, not a fake GPU result."""
     if not shot.get('first') or shot.get('last'):
@@ -287,23 +304,31 @@ class ComfyEngine:
             width, height = sizes[shot['quality']]
             if not portrait:
                 width, height = height, width
+            requested_frames = round(shot['seconds'] * FPS)
             frames = max(22, 5 + 17 * math.ceil((math.ceil(shot['seconds'] * FPS) - 5) / 17))
             perf['generation'] = {'width': width, 'height': height, 'frames': frames,
-                                  'steps': job.get('steps', 20), 'fps': FPS}
+                                  'steps': job.get('steps', 20), 'fps': FPS, 'requested_frames': requested_frames,
+                                  'padding_frames': frames - requested_frames}
             queue_run.WORKFLOW = str(WORKFLOW)
             queue_run.SERVER = COMFY_URL
+            # Freeze the noise seed once per logical job, including manual
+            # automatic-seed requests; requeue cannot silently change it.
+            if job.get('seed') is None:
+                job['seed'] = shot['seed'] if shot['seed'] is not None else random.randrange(2**32)
+            perf['generation']['seed'] = job['seed']
             update(7, '准备参考图与 H3 工作流')
-            overrides = {'11.steps': job.get('steps', 20), '12.noise_seed': shot['seed'] if shot['seed'] is not None else random.randrange(2**32),
+            overrides = {'11.steps': job.get('steps', 20), '12.noise_seed': job['seed'],
                          '8.width': width, '8.height': height, '8.length': frames,
                          '8.prompt': shot['prompt'] or shot['visual'],
                          '16.filename_prefix': f"video/drama_studio/{job['id']}/shot"}
+            staged = []
             if shot['first']:
                 folder = self.input_dir / 'drama_studio' / job['id']
                 folder.mkdir(parents=True, exist_ok=True)
                 for node, name, relative in [(17, 'first', shot['first']), (18, 'last', shot['last'] or shot['first'])]:
                     source = project_dir / relative
                     target = folder / (name + source.suffix.lower())
-                    shutil.copyfile(source, target)
+                    staged.append((str(node), source, target))
                     overrides[f'{node}.image'] = target.relative_to(self.input_dir).as_posix()
             try:
                 graph = await asyncio.to_thread(queue_run.build_api_prompt, overrides)
@@ -314,6 +339,17 @@ class ComfyEngine:
                     graph['8']['inputs'].pop(key, None)
                 graph.pop('17', None)
                 graph.pop('18', None)
+            # Image sketches preserve both anchors. Explicit ends and unknown
+            # graph layouts retain the original behaviour, even with opt-in.
+            implicit_end = (job['kind'] == 'video' and job.get('free_end_frame') is True
+                            and bool(shot['first']) and not shot['last'])
+            omitted = omit_implicit_h3_end(graph) if implicit_end else False
+            perf['implicit_end_omitted'] = omitted
+            perf['end_anchor'] = ('none' if not shot['first'] or omitted else
+                                  'explicit' if shot['last'] else 'implicit_first')
+            for node, source, target in staged:
+                if node != '18' or not omitted:
+                    shutil.copyfile(source, target)
         if graph is not None:
             perf['audio_decode_omitted'] = omit_h3_audio_decode(graph) if job.get('omit_h3_audio') is True else False
         perf['prepare_seconds'] = performance.elapsed(stage)
@@ -365,6 +401,9 @@ class ComfyEngine:
                                 relative = f"renders/{job['id']}.mp4"
                                 shutil.copyfile(source, project_dir / relative)
                             perf['output_seconds'] = performance.elapsed(output_start)
+                            # WS events or durable history, not wall time alone,
+                            # establish whether the sampler actually ran.
+                            performance.record_sampler_status(perf, status, '36' if output_kind == 'native_image' else '13')
                             return relative
                     await asyncio.sleep(4)
                 raise RuntimeError('生成等待超过 3 小时。重试会继续检查同一个 ComfyUI 任务。')
