@@ -44,9 +44,13 @@ class EngineLifetime(unittest.IsolatedAsyncioTestCase):
 
     async def test_idle_expiration_releases_engine(self):
         with patch('performance.idle_seconds', return_value=.02), patch('performance.severe_ram_pressure', return_value=False):
+            released = asyncio.Event()
+            self.studio.comfy.release.side_effect = released.set
             task = asyncio.create_task(self.studio.wait_for_job())
             try:
-                await asyncio.sleep(.06)
+                # Windows timer scheduling can exceed a fixed 60 ms delay.
+                # Observe completion of the release, with a bounded timeout.
+                await asyncio.wait_for(released.wait(), 2)
                 self.studio.comfy.release.assert_awaited_once()
                 self.assertFalse(task.done())
                 self.studio.wake.set()
