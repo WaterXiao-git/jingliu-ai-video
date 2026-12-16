@@ -18,6 +18,8 @@ from aiohttp import ClientSession, web
 from PIL import Image
 
 import engine
+import image_backend
+import performance
 
 HERE = Path(__file__).resolve().parent
 STATIC = HERE / 'web'
@@ -146,27 +148,56 @@ class Studio:
         self.wake.set()
         return job
 
+    def has_queued_job(self):
+        return any(item['state'] == 'queued' for item in self.jobs.values())
+
+    async def wait_for_job(self):
+        # Autopilot enqueues the next dependent shot only after observing the
+        # previous result. A short empty queue is not the end of a production.
+        self.wake.clear()
+        if self.has_queued_job():
+            return
+        hold = performance.idle_seconds()
+        deadline = time.monotonic() + hold
+        while self.comfy.alive() and not self.has_queued_job():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or performance.severe_ram_pressure():
+                break
+            try:
+                await asyncio.wait_for(self.wake.wait(), min(remaining, 5))
+                return
+            except TimeoutError:
+                pass
+        if not self.has_queued_job():
+            await self.comfy.release()
+        if not self.has_queued_job():
+            await self.wake.wait()
+
     async def worker(self):
         while True:
             job = next((item for item in self.jobs.values() if item['state'] == 'queued'), None)
             if job is None:
-                await self.comfy.release()
-                self.wake.clear()
-                if not any(item['state'] == 'queued' for item in self.jobs.values()):
-                    await self.wake.wait()
+                await self.wait_for_job()
                 continue
 
             def update(progress, message):
                 job.update(progress=max(job['progress'], round(progress)), message=message)
                 self.save_job(job)
 
-            job.update(state='running', started=time.time())
+            started = time.time()
+            perf_start = time.monotonic()
+            if job.get('performance'):
+                job['performance_history'] = (job.get('performance_history', []) + [job['performance']])[-5:]
+            job.update(state='running', started=started,
+                       performance={'queue_seconds': round(max(0, started - job.get('queued_at', job['created'])), 3)})
             update(1, '正在准备')
             try:
                 project = self.project(job['project_id'])
                 folder = self.folder(project['id'])
                 if job['kind'] not in ('video', 'image'):
-                    await self.comfy.release()
+                    ram = performance.available_ram() if job['kind'] == 'still_render' else None
+                    if ram is None or ram < 3 * 1024**3 or performance.idle_seconds() <= 0:
+                        await self.comfy.release()
                 if job['kind'] in ('video', 'image'):
                     if job.get('prompt_id'):
                         prompt_id = job['prompt_id']
@@ -201,9 +232,18 @@ class Studio:
                         if job.get('reference'):
                             self.media_file(project, job['reference'], IMAGE_EXT)
                             sketch.update(first=job['reference'], last=job['reference'])
-                        path = await self.comfy.video(folder, project, sketch, job, update)
+                        path = await self.comfy.sketch(folder, project, sketch, job, update)
                         target[field] = path
                     job['file'] = path
+                elif job['kind'] == 'still_render':
+                    shot = self.find_shot(project, job['shot_id'])
+                    path = await engine.render_still(folder, project, shot, job, update)
+                    if shot['clip'] and shot['clip'] not in shot['versions']:
+                        shot['versions'].append(shot['clip'])
+                    shot['clip'] = path
+                    job['file'] = path
+                elif job['kind'] == 'speech_preflight':
+                    await engine.preflight_speech(folder, project, job, update)
                 elif job['kind'] == 'draft':
                     update(20, 'Ollama 正在编写剧本与分镜')
                     project['draft'] = await engine.draft(self.session, project, **job['options'])
@@ -216,13 +256,16 @@ class Studio:
                     job['file'] = path
                 self.save(project)
                 job['state'] = 'done'
+                job['performance']['run_seconds'] = performance.elapsed(perf_start)
                 update(100, '已完成')
             except asyncio.CancelledError:
                 job['state'] = 'failed'
+                job['performance']['run_seconds'] = performance.elapsed(perf_start)
                 update(job['progress'], '工作台已关闭，可以重新启动后重试。')
                 raise
             except Exception as error:
                 job['state'] = 'failed'
+                job['performance']['run_seconds'] = performance.elapsed(perf_start)
                 update(job['progress'], getattr(error, 'text', str(error))[:2500] or type(error).__name__)
 
     @staticmethod
@@ -282,7 +325,8 @@ def api(studio):
                                   'models': [item['name'] for item in (ollama or {}).get('models', [])],
                                   'ollama': ollama is not None, 'voices': engine.VOICES,
                                   'community': os.environ.get('JINGLIU_COMMUNITY', ''),
-                                  'h3_confirmed': bool(os.environ.get('JINGLIU_REGION'))})
+                                  'h3_confirmed': bool(os.environ.get('JINGLIU_REGION')),
+                                  'image_renderer': 'native_configured' if image_backend.configured_checkpoint() else 'h3'})
 
     @routes.get('/api/identity')
     async def identity(request):
@@ -487,6 +531,8 @@ def api(studio):
             require(bool(os.environ.get('JINGLIU_REGION')), '请先通过部署工具确认模型许可并启动工作台。', 409)
         if kind == 'video':
             steps = body.get('steps', 20)
+            free_end_frame = body.get('free_end_frame', False)
+            require(type(free_end_frame) is bool, '自由尾帧选项须为布尔值。')
             require(type(steps) is int and 4 <= steps <= 40, '采样步数请使用 4–40 的整数。')
             shots = [studio.find_shot(project, body['shot_id'])] if body.get('shot_id') else [s for s in project['shots'] if s['first'] and not s['clip']]
             require(shots, '没有待生成的镜头。请先选择首帧，或在单镜头页面重新生成。')
@@ -496,7 +542,7 @@ def api(studio):
                 if shot['last']:
                     studio.media_file(project, shot['last'], IMAGE_EXT)
                 require(shot['prompt'] or shot['visual'], f"请为「{shot['title']}」填写动作提示词。")
-            jobs = [studio.enqueue(project, 'video', shot_id=shot['id'], label=shot['title'], steps=steps) for shot in shots]
+            jobs = [studio.enqueue(project, 'video', shot_id=shot['id'], label=shot['title'], steps=steps, free_end_frame=free_end_frame) for shot in shots]
         elif kind == 'image':
             if body.get('asset_id'):
                 asset = next((a for a in project['assets'] if a['id'] == body['asset_id']), None)
@@ -548,11 +594,11 @@ def api(studio):
             shot = studio.find_shot(project, job['shot_id'])
             require(shot['first'], '请重新设置首帧。')
         if job.get('prompt_id'):
-            job.update(state='queued', progress=0, message='等待重新检查原任务')
+            job.update(state='queued', progress=0, queued_at=time.time(), message='等待重新检查原任务')
             studio.save_job(job)
             studio.wake.set()
             return web.json_response(job)
-        fields = {key: copy.deepcopy(job[key]) for key in ('shot_id', 'asset_id', 'label', 'options') if key in job}
+        fields = {key: copy.deepcopy(job[key]) for key in ('shot_id', 'asset_id', 'label', 'options', 'steps', 'reference', 'renderer', 'image_checkpoint', 'seed', 'speech_preflight', 'speech_tokens', 'speech_shots', 'voice', 'omit_h3_audio', 'free_end_frame') if key in job}
         return web.json_response(studio.enqueue(project, job['kind'], **fields))
 
     return routes

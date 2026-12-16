@@ -87,7 +87,7 @@ class DesktopDistribution(unittest.TestCase):
 
     def test_real_distribution_contains_required_runtime_assets(self):
         names = {p.relative_to(ROOT).as_posix() for p in build.payload_files()}
-        self.assertTrue({'studio/engine.py', 'studio/local_speech.ps1', 'studio/demo/robot.png',
+        self.assertTrue({'studio/engine.py', 'studio/performance.py', 'studio/media_cache.py', 'studio/image_backend.py', 'studio/local_speech.ps1', 'studio/demo/robot.png',
                          'docs/MINIMAX-H3-LICENSE.txt', 'LICENSE', 'NOTICE.md',
                          'scripts/queue_run.py', 'workflows/MiniMax_H3_FL2VA_audio.json',
                          'deploy/acceptance_guard/sitecustomize.py', 'deploy/qwen2.5.Modelfile',
